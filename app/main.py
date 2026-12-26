@@ -1,15 +1,26 @@
-"""FastAPI admin + chat API. Auth: X-API-Key header (per tenant, hashed)."""
+"""FastAPI admin + chat API. Auth: X-API-Key header (per tenant, hashed).
+
+WhatsApp webhook endpoints are unauthenticated by API key (Meta calls them);
+they are protected by the per-channel verify token (GET handshake) and the
+X-Hub-Signature-256 HMAC when WHATSAPP_APP_SECRET is set.
+"""
+import json
 import os
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
 
 from .connectors import build_connector
 from .runtime import chat as run_chat
 from .store import Store
+from .whatsapp import (WhatsAppSender, build_template_payload,
+                       process_webhook, verify_signature)
 
 store = Store(os.environ.get("PLATFORM_DB", "platform.db"))
-app = FastAPI(title="AI Employees Platform", version="0.1.0")
+app = FastAPI(title="AI Employees Platform", version="0.2.0")
+# Injectable for tests; default sends via Graph API with urllib.
+whatsapp_sender = WhatsAppSender()
 
 
 class TenantIn(BaseModel):
@@ -56,6 +67,38 @@ class ConnectorPatch(BaseModel):
 class ChatIn(BaseModel):
     question: str
     contact: str = ""
+
+
+class ChannelIn(BaseModel):
+    type: str = "whatsapp"
+    name: str = ""
+    phone_number_id: str
+    waba_id: str = ""
+    verify_token: str
+    access_token_env: str  # env var NAME holding the token, never the token
+    employee_id: str
+    active: bool = True
+    template_name: str = ""
+    template_language: str = "ar"
+
+
+class ChannelPatch(BaseModel):
+    name: str | None = None
+    phone_number_id: str | None = None
+    waba_id: str | None = None
+    verify_token: str | None = None
+    access_token_env: str | None = None
+    employee_id: str | None = None
+    active: bool | None = None
+    template_name: str | None = None
+    template_language: str | None = None
+
+
+class TemplateSendIn(BaseModel):
+    to: str
+    template_name: str | None = None  # defaults to channel config
+    language: str | None = None
+    parameters: list = []
 
 
 def tenant(x_api_key: str = Header(default="")):
@@ -165,3 +208,102 @@ def leads(t=Depends(tenant)):
 @app.get("/audit")
 def audit(t=Depends(tenant)):
     return store.list_audit(t["id"])
+
+
+# -- WhatsApp channels ---------------------------------------------------
+@app.get("/channels")
+def list_channels(t=Depends(tenant)):
+    return store.list_channels(t["id"])
+
+
+@app.post("/channels", status_code=201)
+def create_channel(body: ChannelIn, t=Depends(tenant)):
+    try:
+        return store.create_channel(t["id"], body.model_dump())
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+
+
+@app.get("/channels/{cid}")
+def get_channel(cid: str, t=Depends(tenant)):
+    channel = store.get_channel(t["id"], cid)
+    if not channel:
+        raise HTTPException(404, "channel not found")
+    return channel
+
+
+@app.patch("/channels/{cid}")
+def update_channel(cid: str, body: ChannelPatch, t=Depends(tenant)):
+    try:
+        channel = store.update_channel(
+            t["id"], cid, body.model_dump(exclude_unset=True))
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    if not channel:
+        raise HTTPException(404, "channel not found")
+    return channel
+
+
+@app.delete("/channels/{cid}")
+def delete_channel(cid: str, t=Depends(tenant)):
+    if not store.delete_channel(t["id"], cid):
+        raise HTTPException(404, "channel not found")
+    return {"deleted": True}
+
+
+@app.post("/channels/{cid}/send-template")
+def send_template(cid: str, body: TemplateSendIn, t=Depends(tenant)):
+    """Send an approved template (required outside the 24h window)."""
+    channel = store.get_channel(t["id"], cid)
+    if not channel:
+        raise HTTPException(404, "channel not found")
+    name = body.template_name or channel["template_name"]
+    if not name:
+        raise HTTPException(422, "template_name required (body or channel config)")
+    payload = build_template_payload(
+        body.to, name, body.language or channel["template_language"],
+        body.parameters)
+    try:
+        result = whatsapp_sender.send(channel, payload)
+    except Exception as e:
+        raise HTTPException(502, f"whatsapp send failed: {e}")
+    store.audit(t["id"], "admin", "whatsapp.template_sent",
+                {"channel_id": cid, "to": body.to, "template": name})
+    return {"sent": True, "result": result}
+
+
+@app.get("/conversations")
+def list_conversations(t=Depends(tenant)):
+    return store.list_conversations(t["id"])
+
+
+@app.post("/conversations/{cid}/resume")
+def resume_conversation(cid: str, t=Depends(tenant)):
+    conv = store.resume_conversation(t["id"], cid)
+    if not conv:
+        raise HTTPException(404, "conversation not found")
+    return conv
+
+
+# -- WhatsApp webhook (called by Meta, no API key) ------------------------
+@app.get("/webhooks/whatsapp")
+def whatsapp_verify(request: Request):
+    params = request.query_params
+    if params.get("hub.mode") == "subscribe" and store.channel_by_verify_token(
+            params.get("hub.verify_token", "")):
+        return PlainTextResponse(params.get("hub.challenge", ""))
+    raise HTTPException(403, "verification failed")
+
+
+@app.post("/webhooks/whatsapp")
+async def whatsapp_webhook(request: Request):
+    body = await request.body()
+    secret = os.environ.get("WHATSAPP_APP_SECRET")
+    if secret and not verify_signature(
+            secret, body, request.headers.get("x-hub-signature-256", "")):
+        raise HTTPException(403, "invalid signature")
+    try:
+        payload = json.loads(body or b"{}")
+    except json.JSONDecodeError:
+        raise HTTPException(400, "invalid JSON")
+    return {"ok": True, "results": process_webhook(store, payload, whatsapp_sender)}
