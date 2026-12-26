@@ -91,11 +91,11 @@ Docker: `docker compose up --build` (seeds demo data on first start via
   until a human resumes it, and template messages outside the 24h window.
   Full setup: [docs/WHATSAPP.md](docs/WHATSAPP.md).
 
-## Admin API (all need `X-API-Key`, except bootstrap)
+## Admin API (all need `X-API-Key`; tenant creation needs `X-Admin-Key`)
 
 | Endpoint | Purpose |
 |---|---|
-| `POST /tenants` | Bootstrap a tenant, returns API key once (protect in prod) |
+| `POST /tenants` | Create a company (`X-Admin-Key` required), returns API key once |
 | `GET/POST /employees`, `GET/PATCH/DELETE /employees/{id}` | Manage employees; PATCH applies immediately |
 | `GET/POST /connectors`, `PATCH/DELETE /connectors/{id}` | Manage data connectors + mappings |
 | `GET /connectors/{id}/health` | Test a client data connection |
@@ -129,7 +129,7 @@ Secrets are referenced by environment-variable **name** (`dsn_env`,
 ## Tests
 
 ```bash
-.venv/bin/python -m unittest discover -s tests -v   # 30 tests
+.venv/bin/python -m unittest discover -s tests -v   # 45 tests
 ```
 
 Covers tenant isolation, immediate config change, field remapping changing
@@ -141,12 +141,31 @@ and the admin layer: tasks CRUD + runtime inclusion, contracts,
 subscription/invoice generation + mark-paid, suspended-company and
 inactive-subscription reply blocking, admin-vs-tenant auth separation, MRR.
 
+## Security, reliability & speed
+
+Hardened MVP — see [docs/SECURITY.md](docs/SECURITY.md),
+[docs/RELIABILITY.md](docs/RELIABILITY.md) and
+[docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the threat model, failure
+modes and measured local numbers. Highlights: admin-gated tenant creation,
+hashed keys with constant-time compare, rate limiting + body caps,
+security headers, restrictive CORS, SSRF-guarded REST connector,
+file-path restrictions, SQL identifier validation, secret masking in API
+responses and audit logs, graceful escalation when client data or the LLM
+is down, transactions, idempotent leads/webhooks, `/healthz` + `/readyz`,
+structured request logs, connector/config caching with immediate
+invalidation, tenant-query indexes, pagination, and pinned dependencies.
+Local smoke: ~2,700–3,000 grounded chat req/s, single-chat p50 ≈ 0.18 ms
+(local fallback, demo data — not a production capacity claim).
+
 ## Docs
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — components, tenancy, runtime
 - [docs/CONNECTORS.md](docs/CONNECTORS.md) — mapping spec, adding connectors, security
 - [docs/WHATSAPP.md](docs/WHATSAPP.md) — Meta setup, webhook, 24h window, templates, handoff
 - [docs/ADMIN.md](docs/ADMIN.md) — developer dashboard, tasks, contracts, subscriptions/invoices
+- [docs/SECURITY.md](docs/SECURITY.md) — threat model, controls, remaining production work
+- [docs/RELIABILITY.md](docs/RELIABILITY.md) — SLOs, failure modes, backup/restore
+- [docs/PERFORMANCE.md](docs/PERFORMANCE.md) — measured local latency/throughput, scaling path
 - [docs/CI.md](docs/CI.md) — CI workflow (add manually; see note there)
 
 ## Roadmap
@@ -159,9 +178,10 @@ inbox, usage metering per tenant.
 ## Honest limitations
 
 MVP: keyword search (not embeddings) over connector records, SQLite platform
-DB, single-process, booking intent detection is keyword-based, `/tenants`
-bootstrap is unauthenticated, subscriptions are record-keeping without a
-payment gateway, and the SQL connector's Postgres path needs `psycopg`
-installed. The architecture (config-driven employees + movable
+DB, single-process (in-memory rate limit/cache), booking intent detection is
+keyword-based, subscriptions are record-keeping without a payment gateway,
+and the SQL connector's Postgres path needs `psycopg` installed. Production
+still needs TLS termination, a secrets manager, Postgres with RLS, and an
+external penetration test — see docs/SECURITY.md. The architecture (config-driven employees + movable
 connectors + isolation + audit) is the point; each limitation has a clear
 upgrade path in the docs.
