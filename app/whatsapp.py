@@ -15,6 +15,8 @@ import hashlib
 import hmac
 import json
 import os
+import time
+import urllib.error
 import urllib.request
 
 from .runtime import chat as run_chat
@@ -64,8 +66,20 @@ class WhatsAppSender:
             url, data=json.dumps(payload).encode(),
             headers={**headers, "Content-Type": "application/json"},
             method="POST")
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            return json.loads(resp.read().decode() or "{}")
+        last = None
+        for attempt in range(3):  # bounded retries, 5xx/network only
+            try:
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    return json.loads(resp.read(1024 * 1024).decode() or "{}")
+            except urllib.error.HTTPError as exc:
+                if exc.code < 500:
+                    raise
+                last = exc
+            except Exception as exc:
+                last = exc
+            if attempt < 2:
+                time.sleep(min(0.3 * (2 ** attempt), 2.0))
+        raise last
 
     def send(self, channel, payload):
         token = os.environ.get(channel["access_token_env"])
@@ -134,7 +148,14 @@ def process_webhook(store, payload, sender):
                             "conversation_id": conv["id"]})
             continue
 
-        result = run_chat(store, tenant_id, employee, text, contact=wa_id)
+        try:
+            result = run_chat(store, tenant_id, employee, text, contact=wa_id,
+                              idempotency_key=f"wa:{msg_id}" if msg_id else None)
+        except Exception:
+            store.audit(tenant_id, "whatsapp", "runtime.failed",
+                        {"conversation_id": conv["id"]})
+            result = {"answer": "عذراً، حدث عطل مؤقت. حأصعّد طلبك لفريقنا.",
+                      "citations": [], "escalated": True}
         if result["escalated"]:
             store.set_conversation_needs_human(conv["id"], True)
             store.audit(tenant_id, "whatsapp", "conversation.escalated",
@@ -146,7 +167,8 @@ def process_webhook(store, payload, sender):
         except Exception as e:  # webhook must still 200; failure is audited
             status = "send_failed"
             store.audit(tenant_id, "whatsapp", "message.send_failed",
-                        {"conversation_id": conv["id"], "error": str(e)})
+                        {"conversation_id": conv["id"],
+                         "error": type(e).__name__})
         store.log_conversation_message(conv["id"], "out", result["answer"])
         results.append({"message_id": msg_id, "status": status,
                         "conversation_id": conv["id"],
