@@ -4,14 +4,25 @@ WhatsApp webhook endpoints are unauthenticated by API key (Meta calls them);
 they are protected by the per-channel verify token (GET handshake) and the
 X-Hub-Signature-256 HMAC when WHATSAPP_APP_SECRET is set.
 """
+import hashlib
 import hmac
 import json
+import logging
 import os
+import threading
+import time
+import uuid
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import FileResponse, PlainTextResponse
-from pydantic import BaseModel
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from pydantic import BaseModel, ConfigDict, Field
+from starlette.middleware.base import BaseHTTPMiddleware
+
+logger = logging.getLogger("ai_employees")
+logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"))
 
 from .connectors import build_connector
 from .runtime import chat as run_chat
@@ -19,57 +30,185 @@ from .store import Store, hash_key
 from .whatsapp import (WhatsAppSender, build_template_payload,
                        process_webhook, verify_signature)
 
+def _env_int(name, default, lo, hi):
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise RuntimeError(f"{name} must be an integer, got {raw!r}")
+    if not lo <= value <= hi:
+        raise RuntimeError(f"{name} must be between {lo} and {hi}")
+    return value
+
+
+def validate_startup_config():
+    """Fail fast with clear errors on invalid configuration."""
+    _env_int("RATE_LIMIT_PER_MINUTE", 300, 1, 100000)
+    _env_int("MAX_BODY_BYTES", 262144, 1024, 10 * 1024 * 1024)
+    admin_key = os.environ.get("ADMIN_API_KEY", "")
+    if admin_key and len(admin_key) < 16:
+        logger.warning("ADMIN_API_KEY is short; use at least 32 random chars")
+    if os.environ.get("ALLOW_UNAUTHENTICATED_BOOTSTRAP") == "1":
+        logger.warning("unauthenticated /tenants bootstrap is ENABLED (dev only)")
+    if not os.environ.get("WHATSAPP_APP_SECRET"):
+        logger.warning("WHATSAPP_APP_SECRET not set; webhook signatures "
+                       "cannot be verified (set it in production)")
+
+
+validate_startup_config()
 store = Store(os.environ.get("PLATFORM_DB", "platform.db"))
-app = FastAPI(title="AI Employees Platform", version="0.3.0")
+_docs = os.environ.get("ENABLE_API_DOCS") == "1"
+app = FastAPI(title="AI Employees Platform", version="0.4.0",
+              docs_url="/docs" if _docs else None,
+              redoc_url=None,
+              openapi_url="/openapi.json" if _docs else None)
+
+_cors = [o.strip() for o in os.environ.get("CORS_ALLOWED_ORIGINS", "").split(",")
+         if o.strip()]
+if _cors:  # restrictive by default: no CORS unless explicitly configured
+    app.add_middleware(CORSMiddleware, allow_origins=_cors,
+                       allow_methods=["GET", "POST", "PATCH", "DELETE"],
+                       allow_headers=["Content-Type", "X-API-Key",
+                                      "X-Admin-Key", "Idempotency-Key"])
+
+
+class _RateLimiter:
+    """In-memory token bucket per (IP, credential fingerprint)."""
+    def __init__(self):
+        self._buckets = {}
+        self._lock = threading.Lock()
+
+    def allow(self, key, per_minute):
+        now = time.monotonic()
+        with self._lock:
+            tokens, updated = self._buckets.get(key, (float(per_minute), now))
+            tokens = min(float(per_minute),
+                         tokens + (now - updated) * per_minute / 60.0)
+            if tokens < 1:
+                self._buckets[key] = (tokens, now)
+                return False
+            self._buckets[key] = (tokens - 1, now)
+            if len(self._buckets) > 10000:  # bound memory
+                self._buckets = {k: v for k, v in self._buckets.items()
+                                 if now - v[1] < 120}
+            return True
+
+
+rate_limiter = _RateLimiter()
+
+
+class HardeningMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request, call_next):
+        request_id = request.headers.get("x-request-id") or uuid.uuid4().hex[:16]
+        request.state.request_id = request_id
+        max_body = _env_int("MAX_BODY_BYTES", 262144, 1024, 10 * 1024 * 1024)
+        length = request.headers.get("content-length")
+        if length and length.isdigit() and int(length) > max_body:
+            return JSONResponse({"detail": "request body too large",
+                                 "request_id": request_id}, status_code=413)
+        if request.url.path not in ("/healthz", "/readyz", "/health"):
+            cred = (request.headers.get("x-api-key")
+                    or request.headers.get("x-admin-key") or "")
+            fingerprint = hashlib.sha256(cred.encode()).hexdigest()[:12] if cred else "-"
+            ip = request.client.host if request.client else "-"
+            per_minute = _env_int("RATE_LIMIT_PER_MINUTE", 300, 1, 100000)
+            if not rate_limiter.allow(f"{ip}:{fingerprint}", per_minute):
+                return JSONResponse({"detail": "rate limit exceeded",
+                                     "request_id": request_id},
+                                    status_code=429,
+                                    headers={"Retry-After": "60"})
+        started = time.perf_counter()
+        response = await call_next(request)
+        response.headers["X-Request-ID"] = request_id
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+            "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+            "frame-ancestors 'none'")
+        if os.environ.get("ENABLE_HSTS") == "1":
+            response.headers["Strict-Transport-Security"] = \
+                "max-age=31536000; includeSubDomains"
+        logger.info(json.dumps({
+            "request_id": request_id, "method": request.method,
+            "path": request.url.path, "status": response.status_code,
+            "ms": round((time.perf_counter() - started) * 1000, 2)}))
+        return response
+
+
+app.add_middleware(HardeningMiddleware)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_handler(request, exc):
+    # Strip echoed input values (may contain secrets) from 422 responses.
+    errors = [{"loc": list(e.get("loc", [])), "msg": e.get("msg", "invalid"),
+               "type": e.get("type", "")} for e in exc.errors()]
+    return JSONResponse({"detail": errors}, status_code=422)
+
+
+@app.exception_handler(Exception)
+async def unhandled_handler(request, exc):
+    request_id = getattr(request.state, "request_id", "-")
+    logger.exception("unhandled error request_id=%s", request_id)
+    return JSONResponse({"detail": "internal server error",
+                         "request_id": request_id}, status_code=500)
 STATIC_DIR = Path(__file__).parent / "static"
 # Injectable for tests; default sends via Graph API with urllib.
 whatsapp_sender = WhatsAppSender()
 
 
-class TenantIn(BaseModel):
-    name: str
-    sector: str = ""
-    contact: str = ""
+class _In(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class TenantIn(_In):
+    name: str = Field(min_length=1, max_length=200)
+    sector: str = Field(default="", max_length=200)
+    contact: str = Field(default="", max_length=200)
     status: str = "active"
 
 
-class CompanyPatch(BaseModel):
-    name: str | None = None
+class CompanyPatch(_In):
+    name: str | None = Field(default=None, max_length=200)
     sector: str | None = None
     contact: str | None = None
     status: str | None = None
 
 
-class TaskIn(BaseModel):
-    title: str
-    description: str = ""
-    trigger_note: str = ""
+class TaskIn(_In):
+    title: str = Field(min_length=1, max_length=200)
+    description: str = Field(default="", max_length=2000)
+    trigger_note: str = Field(default="", max_length=500)
     enabled: bool = True
 
 
-class TaskPatch(BaseModel):
-    title: str | None = None
+class TaskPatch(_In):
+    title: str | None = Field(default=None, max_length=200)
     description: str | None = None
     trigger_note: str | None = None
     enabled: bool | None = None
 
 
-class ContractIn(BaseModel):
+class ContractIn(_In):
     tenant_id: str | None = None  # required on /admin, ignored tenant-scoped
     employee_id: str | None = None
-    job_title: str
+    job_title: str = Field(min_length=1, max_length=200)
     role: str = ""
     start_date: str = ""
     end_date: str = ""
-    monthly_price: float = 0
-    currency: str = "SAR"
+    monthly_price: float = Field(default=0, ge=0, le=1000000)
+    currency: str = Field(default="SAR", min_length=3, max_length=3)
     status: str = "draft"
-    terms: str = ""
+    terms: str = Field(default="", max_length=4000)
 
 
-class ContractPatch(BaseModel):
+class ContractPatch(_In):
     employee_id: str | None = None
-    job_title: str | None = None
+    job_title: str | None = Field(default=None, max_length=200)
     role: str | None = None
     start_date: str | None = None
     end_date: str | None = None
@@ -79,18 +218,18 @@ class ContractPatch(BaseModel):
     terms: str | None = None
 
 
-class SubscriptionIn(BaseModel):
+class SubscriptionIn(_In):
     tenant_id: str | None = None  # required on /admin, ignored tenant-scoped
-    plan_name: str
-    monthly_price: float = 0
-    currency: str = "SAR"
+    plan_name: str = Field(min_length=1, max_length=200)
+    monthly_price: float = Field(default=0, ge=0, le=1000000)
+    currency: str = Field(default="SAR", min_length=3, max_length=3)
     status: str = "active"
     current_period_start: str | None = None
     current_period_end: str | None = None
 
 
-class SubscriptionPatch(BaseModel):
-    plan_name: str | None = None
+class SubscriptionPatch(_In):
+    plan_name: str | None = Field(default=None, max_length=200)
     monthly_price: float | None = None
     currency: str | None = None
     status: str | None = None
@@ -99,21 +238,21 @@ class SubscriptionPatch(BaseModel):
     next_billing_date: str | None = None
 
 
-class EmployeeIn(BaseModel):
-    name: str
+class EmployeeIn(_In):
+    name: str = Field(min_length=1, max_length=200)
     role: str = "customer_service"
-    instructions: str = ""
-    model: str = "local-fallback"
-    channels: list = ["web"]
-    allowed_tools: list = ["search_records"]
+    instructions: str = Field(default="", max_length=8000)
+    model: str = Field(default="local-fallback", max_length=100)
+    channels: list[str] = Field(default=["web"], max_length=8)
+    allowed_tools: list[str] = Field(default=["search_records"], max_length=8)
     allow_writes: bool = False
     active: bool = True
     connector_id: str | None = None
-    tasks: list = []  # [{title, description, trigger_note, enabled}]
+    tasks: list = Field(default=[], max_length=50)  # [{title, description, trigger_note, enabled}]
 
 
-class EmployeePatch(BaseModel):
-    name: str | None = None
+class EmployeePatch(_In):
+    name: str | None = Field(default=None, max_length=200)
     role: str | None = None
     instructions: str | None = None
     model: str | None = None
@@ -125,54 +264,54 @@ class EmployeePatch(BaseModel):
     tasks: list | None = None  # replace-all when provided
 
 
-class ConnectorIn(BaseModel):
-    name: str
+class ConnectorIn(_In):
+    name: str = Field(min_length=1, max_length=200)
     type: str  # csv | sql | rest
     config: dict = {}
     mapping: dict = {}
 
 
-class ConnectorPatch(BaseModel):
-    name: str | None = None
+class ConnectorPatch(_In):
+    name: str | None = Field(default=None, max_length=200)
     config: dict | None = None
     mapping: dict | None = None
 
 
-class ChatIn(BaseModel):
-    question: str
-    contact: str = ""
+class ChatIn(_In):
+    question: str = Field(min_length=1, max_length=4000)
+    contact: str = Field(default="", max_length=200)
 
 
-class ChannelIn(BaseModel):
+class ChannelIn(_In):
     type: str = "whatsapp"
-    name: str = ""
-    phone_number_id: str
+    name: str = Field(default="", max_length=200)
+    phone_number_id: str = Field(min_length=1, max_length=64)
     waba_id: str = ""
-    verify_token: str
-    access_token_env: str  # env var NAME holding the token, never the token
+    verify_token: str = Field(min_length=8, max_length=200)
+    access_token_env: str = Field(pattern=r"^[A-Z][A-Z0-9_]{1,63}$")  # env var NAME holding the token, never the token
     employee_id: str
     active: bool = True
-    template_name: str = ""
+    template_name: str = Field(default="", max_length=200)
     template_language: str = "ar"
 
 
-class ChannelPatch(BaseModel):
-    name: str | None = None
-    phone_number_id: str | None = None
+class ChannelPatch(_In):
+    name: str | None = Field(default=None, max_length=200)
+    phone_number_id: str | None = Field(default=None, max_length=200)
     waba_id: str | None = None
-    verify_token: str | None = None
-    access_token_env: str | None = None
+    verify_token: str | None = Field(default=None, max_length=200)
+    access_token_env: str | None = Field(default=None, max_length=200)
     employee_id: str | None = None
     active: bool | None = None
-    template_name: str | None = None
+    template_name: str | None = Field(default=None, max_length=200)
     template_language: str | None = None
 
 
-class TemplateSendIn(BaseModel):
-    to: str
-    template_name: str | None = None  # defaults to channel config
+class TemplateSendIn(_In):
+    to: str = Field(min_length=5, max_length=32)
+    template_name: str | None = Field(default=None, max_length=200)  # defaults to channel config
     language: str | None = None
-    parameters: list = []
+    parameters: list = Field(default=[], max_length=20)
 
 
 def tenant(x_api_key: str = Header(default="")):
@@ -194,13 +333,26 @@ def admin(x_admin_key: str = Header(default="")):
 
 
 @app.get("/health")
+@app.get("/healthz")
 def health():
     return {"ok": True}
 
 
+@app.get("/readyz")
+def ready():
+    try:
+        store.ping()
+    except Exception:
+        raise HTTPException(503, "database unavailable")
+    return {"ok": True, "db": True}
+
+
 @app.post("/tenants", status_code=201)
-def create_tenant(body: TenantIn):
-    """Bootstrap only — protect/remove in production. Returns key once."""
+def create_tenant(body: TenantIn, request: Request):
+    """Create a company. Requires X-Admin-Key, unless the explicit dev-only
+    ALLOW_UNAUTHENTICATED_BOOTSTRAP=1 flag is set. Returns API key once."""
+    if os.environ.get("ALLOW_UNAUTHENTICATED_BOOTSTRAP") != "1":
+        admin(request.headers.get("x-admin-key", ""))
     try:
         return store.create_tenant(body.name, body.sector, body.contact,
                                    body.status)
@@ -214,8 +366,8 @@ def my_company(t=Depends(tenant)):
 
 
 @app.get("/employees")
-def list_employees(t=Depends(tenant)):
-    return store.list_employees(t["id"])
+def list_employees(t=Depends(tenant), limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0)):
+    return store.list_employees(t["id"], limit, offset)
 
 
 @app.post("/employees", status_code=201)
@@ -254,18 +406,25 @@ def delete_employee(eid: str, t=Depends(tenant)):
 
 
 @app.get("/connectors")
-def list_connectors(t=Depends(tenant)):
-    return store.list_connectors(t["id"])
+def list_connectors(t=Depends(tenant), limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0)):
+    return store.list_connectors(t["id"], limit, offset)
 
 
 @app.post("/connectors", status_code=201)
 def create_connector(body: ConnectorIn, t=Depends(tenant)):
-    return store.create_connector(t["id"], body.model_dump())
+    try:
+        return store.create_connector(t["id"], body.model_dump())
+    except ValueError as e:
+        raise HTTPException(422, str(e))
 
 
 @app.patch("/connectors/{cid}")
 def update_connector(cid: str, body: ConnectorPatch, t=Depends(tenant)):
-    conn = store.update_connector(t["id"], cid, body.model_dump(exclude_unset=True))
+    try:
+        conn = store.update_connector(t["id"], cid,
+                                      body.model_dump(exclude_unset=True))
+    except ValueError as e:
+        raise HTTPException(422, str(e))
     if not conn:
         raise HTTPException(404, "connector not found")
     return conn
@@ -287,27 +446,30 @@ def connector_health(cid: str, t=Depends(tenant)):
 
 
 @app.post("/employees/{eid}/chat")
-def chat(eid: str, body: ChatIn, t=Depends(tenant)):
+def chat(eid: str, body: ChatIn, t=Depends(tenant),
+         idempotency_key: str = Header(default="", max_length=128)):
     emp = store.get_employee(t["id"], eid)
     if not emp:
         raise HTTPException(404, "employee not found")
-    return run_chat(store, t["id"], emp, body.question, body.contact)
+    return run_chat(store, t["id"], emp, body.question, body.contact,
+                    idempotency_key=idempotency_key or None)
 
 
 @app.get("/leads")
-def leads(t=Depends(tenant)):
-    return store.list_leads(t["id"])
+def leads(t=Depends(tenant), limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0)):
+    return store.list_leads(t["id"], limit, offset)
 
 
 @app.get("/audit")
-def audit(t=Depends(tenant)):
-    return store.list_audit(t["id"])
+def audit(t=Depends(tenant), limit: int = Query(100, ge=1, le=500),
+          offset: int = Query(0, ge=0)):
+    return store.list_audit(t["id"], limit, offset)
 
 
 # -- WhatsApp channels ---------------------------------------------------
 @app.get("/channels")
-def list_channels(t=Depends(tenant)):
-    return store.list_channels(t["id"])
+def list_channels(t=Depends(tenant), limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0)):
+    return store.list_channels(t["id"], limit, offset)
 
 
 @app.post("/channels", status_code=201)
@@ -359,16 +521,16 @@ def send_template(cid: str, body: TemplateSendIn, t=Depends(tenant)):
         body.parameters)
     try:
         result = whatsapp_sender.send(channel, payload)
-    except Exception as e:
-        raise HTTPException(502, f"whatsapp send failed: {e}")
+    except Exception:
+        raise HTTPException(502, "whatsapp send failed")
     store.audit(t["id"], "admin", "whatsapp.template_sent",
                 {"channel_id": cid, "to": body.to, "template": name})
     return {"sent": True, "result": result}
 
 
 @app.get("/conversations")
-def list_conversations(t=Depends(tenant)):
-    return store.list_conversations(t["id"])
+def list_conversations(t=Depends(tenant), limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0)):
+    return store.list_conversations(t["id"], limit, offset)
 
 
 @app.post("/conversations/{cid}/resume")
@@ -413,8 +575,8 @@ def delete_task(eid: str, task_id: str, t=Depends(tenant)):
 
 # -- Contracts / subscriptions / invoices (tenant-scoped, read + create) ---
 @app.get("/contracts")
-def list_my_contracts(t=Depends(tenant)):
-    return store.list_contracts(t["id"])
+def list_my_contracts(t=Depends(tenant), limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0)):
+    return store.list_contracts(t["id"], limit, offset)
 
 
 @app.post("/contracts", status_code=201)
@@ -426,13 +588,13 @@ def create_my_contract(body: ContractIn, t=Depends(tenant)):
 
 
 @app.get("/subscriptions")
-def list_my_subscriptions(t=Depends(tenant)):
-    return store.list_subscriptions(t["id"])
+def list_my_subscriptions(t=Depends(tenant), limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0)):
+    return store.list_subscriptions(t["id"], limit, offset)
 
 
 @app.get("/invoices")
-def list_my_invoices(t=Depends(tenant)):
-    return store.list_invoices(t["id"])
+def list_my_invoices(t=Depends(tenant), limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0)):
+    return store.list_invoices(t["id"], limit, offset)
 
 
 # -- Developer admin dashboard + cross-company API --------------------------
@@ -450,8 +612,8 @@ def admin_overview(_=Depends(admin)):
 
 
 @app.get("/admin/companies")
-def admin_companies(_=Depends(admin)):
-    return store.list_companies()
+def admin_companies(_=Depends(admin), limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0)):
+    return store.list_companies(limit, offset)
 
 
 @app.post("/admin/companies", status_code=201)
@@ -508,8 +670,8 @@ def admin_company_connectors(tid: str, _=Depends(admin)):
 
 
 @app.get("/admin/employees")
-def admin_employees(_=Depends(admin)):
-    return store.list_all_employees()
+def admin_employees(_=Depends(admin), limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0)):
+    return store.list_all_employees(limit, offset)
 
 
 @app.patch("/admin/employees/{eid}")
@@ -573,8 +735,8 @@ def admin_delete_task(eid: str, task_id: str, _=Depends(admin)):
 
 
 @app.get("/admin/contracts")
-def admin_contracts(_=Depends(admin)):
-    return store.list_contracts()
+def admin_contracts(_=Depends(admin), limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0)):
+    return store.list_contracts(None, limit, offset)
 
 
 @app.post("/admin/contracts", status_code=201)
@@ -611,8 +773,8 @@ def admin_delete_contract(cid: str, _=Depends(admin)):
 
 
 @app.get("/admin/subscriptions")
-def admin_subscriptions(_=Depends(admin)):
-    return store.list_subscriptions()
+def admin_subscriptions(_=Depends(admin), limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0)):
+    return store.list_subscriptions(None, limit, offset)
 
 
 @app.post("/admin/subscriptions", status_code=201)
@@ -658,8 +820,8 @@ def admin_generate_invoice(sid: str, _=Depends(admin)):
 
 
 @app.get("/admin/invoices")
-def admin_invoices(_=Depends(admin)):
-    return store.list_invoices()
+def admin_invoices(_=Depends(admin), limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0)):
+    return store.list_invoices(None, limit, offset)
 
 
 @app.post("/admin/invoices/{iid}/mark-paid")
@@ -683,7 +845,11 @@ def whatsapp_verify(request: Request):
 @app.post("/webhooks/whatsapp")
 async def whatsapp_webhook(request: Request):
     body = await request.body()
+    if len(body) > _env_int("MAX_BODY_BYTES", 262144, 1024, 10 * 1024 * 1024):
+        raise HTTPException(413, "request body too large")
     secret = os.environ.get("WHATSAPP_APP_SECRET")
+    if not secret and os.environ.get("WHATSAPP_REQUIRE_SIGNATURE") == "1":
+        raise HTTPException(503, "webhook signature secret not configured")
     if secret and not verify_signature(
             secret, body, request.headers.get("x-hub-signature-256", "")):
         raise HTTPException(403, "invalid signature")
