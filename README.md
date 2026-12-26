@@ -1,0 +1,125 @@
+# AI Employees Platform
+
+Configurable AI employees (customer service, marketing, sales, SEO, social)
+connected to a **movable client database**. Employees are database rows —
+edit name, role, instructions, model, channels, tools and data source from
+the admin API and changes apply immediately, no redeploy. Point an employee
+at a client's existing database by configuring a connector + field mapping,
+not by writing code.
+
+Inspired by "AI team for your office" products, but generic: any tenant, any
+sector, any client data shape.
+
+```mermaid
+flowchart LR
+  Admin[Admin API] -->|CRUD employees/connectors| DB[(Platform DB\ntenants, employees,\nconnectors, audit, leads)]
+  User[Customer: web / WhatsApp*] --> Chat[Chat endpoint\nper employee]
+  Chat --> Runtime[Runtime: grounded search,\ncitations, refusal, tools]
+  Runtime --> DB
+  Runtime --> Conn{Connector}
+  Conn --> CSV[Client CSV]
+  Conn --> SQL[Client SQL DB\nread-only]
+  Conn --> REST[Client REST API]
+  Runtime -.optional.-> LLM[OpenAI-compatible LLM]
+```
+
+\* WhatsApp channel is roadmap; the chat endpoint is channel-agnostic.
+
+## Key ideas
+
+- **Employees as config**: role, instructions, model, channels, allowed
+  tools, write permission, active flag — all editable at runtime.
+- **Movable data layer**: connectors (`csv`, `sql`, `rest`) + field mapping
+  from client columns to canonical concepts (`property: title, price, city,
+  rooms`). Remapping a column changes the data path with zero code change —
+  proven by test.
+- **Multi-tenant isolation**: every employee/connector/lead/audit row is
+  tenant-scoped; API keys are per-tenant and stored hashed. Cross-tenant
+  access is denied — proven by test.
+- **Grounded answers**: replies come only from connector records, cite record
+  IDs like `[P-101]`, and refuse + escalate when there is no evidence.
+- **Safe writes**: read tools are free; `create_lead` (booking) requires the
+  tool to be allowed **and** `allow_writes=true`, and every write/denial and
+  config change lands in the audit log. Client databases are read-only.
+- **Runs with no API key**: deterministic local fallback. Set `LLM_API_KEY`
+  (+ optional `LLM_BASE_URL`) and each employee's `model` field picks the
+  model; LLM failures fall back automatically.
+
+## Run the demo
+
+```bash
+python -m venv .venv && .venv/bin/pip install -r requirements.txt
+.venv/bin/python -m app.seed          # prints tenant api_key + employee_id
+.venv/bin/uvicorn app.main:app --port 8000
+```
+
+```bash
+KEY=<api_key from seed>; EMP=<employee_id from seed>
+curl -X POST localhost:8000/employees/$EMP/chat -H "X-API-Key: $KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"question":"عندكم شقة في الرياض؟ وعايز احجز معاينة","contact":"0500000000"}'
+# -> grounded listings with [P-101] citations + booking lead registered
+curl localhost:8000/leads -H "X-API-Key: $KEY"
+curl localhost:8000/audit -H "X-API-Key: $KEY"
+```
+
+Docker: `docker compose up --build` (seeds demo data on first start via
+`SEED_DEMO=1`, see compose file; check logs for the API key).
+
+## Admin API (all need `X-API-Key`, except bootstrap)
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /tenants` | Bootstrap a tenant, returns API key once (protect in prod) |
+| `GET/POST /employees`, `GET/PATCH/DELETE /employees/{id}` | Manage employees; PATCH applies immediately |
+| `GET/POST /connectors`, `PATCH/DELETE /connectors/{id}` | Manage data connectors + mappings |
+| `GET /connectors/{id}/health` | Test a client data connection |
+| `POST /employees/{id}/chat` | Talk to an employee (`question`, optional `contact`) |
+| `GET /leads`, `GET /audit` | Booking leads and audit trail |
+
+Example — move an employee to a client's existing Postgres table by config:
+
+```bash
+curl -X POST localhost:8000/connectors -H "X-API-Key: $KEY" \
+  -H 'Content-Type: application/json' -d '{
+  "name":"Client listings","type":"sql",
+  "config":{"dsn_env":"CLIENT_DB_DSN","table":"listings"},
+  "mapping":{"entity":"property","fields":{
+    "id":"listing_id","title":"name_ar","price":"price_sar",
+    "city":"city_name","rooms":"bedrooms","description":"details"}}}'
+# then PATCH the employee with the new connector_id — done, no code change
+```
+
+Secrets are referenced by environment-variable **name** (`dsn_env`,
+`auth_header_env`), never stored in the platform DB or repo.
+
+## Tests
+
+```bash
+.venv/bin/python -m unittest discover -s tests -v   # 12 tests
+```
+
+Covers tenant isolation, immediate config change, field remapping changing
+results, grounded answer + refusal, price filtering, write allowed/denied +
+audit, API-key auth, SQL/REST connectors, and the HTTP API end to end.
+
+## Docs
+
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — components, tenancy, runtime
+- [docs/CONNECTORS.md](docs/CONNECTORS.md) — mapping spec, adding connectors, security
+- [docs/CI.md](docs/CI.md) — CI workflow (add manually; see note there)
+
+## Roadmap
+
+WhatsApp/Instagram channels, admin web UI, Postgres platform DB, scheduled
+marketing/SEO employees, per-employee eval sets, human handoff inbox,
+usage metering per tenant.
+
+## Honest limitations
+
+MVP: keyword search (not embeddings) over connector records, SQLite platform
+DB, single-process, booking intent detection is keyword-based, `/tenants`
+bootstrap is unauthenticated, and the SQL connector's Postgres path needs
+`psycopg` installed. The architecture (config-driven employees + movable
+connectors + isolation + audit) is the point; each limitation has a clear
+upgrade path in the docs.
