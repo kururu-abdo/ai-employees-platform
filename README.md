@@ -13,7 +13,9 @@ sector, any client data shape.
 ```mermaid
 flowchart LR
   Admin[Admin API] -->|CRUD employees/connectors| DB[(Platform DB\ntenants, employees,\nconnectors, audit, leads)]
-  User[Customer: web / WhatsApp*] --> Chat[Chat endpoint\nper employee]
+  User[Customer: web chat] --> Chat[Chat endpoint\nper employee]
+  WA[Customer: WhatsApp\nbusiness number] --> Hook[WhatsApp webhook\nverify, dedupe, route]
+  Hook --> Chat
   Chat --> Runtime[Runtime: grounded search,\ncitations, refusal, tools]
   Runtime --> DB
   Runtime --> Conn{Connector}
@@ -23,7 +25,9 @@ flowchart LR
   Runtime -.optional.-> LLM[OpenAI-compatible LLM]
 ```
 
-\* WhatsApp channel is roadmap; the chat endpoint is channel-agnostic.
+WhatsApp is the first live channel (official Cloud API); the runtime is
+channel-agnostic, so Telegram/Messenger/web widget adapters plug in the
+same way. See [docs/WHATSAPP.md](docs/WHATSAPP.md).
 
 ## Key ideas
 
@@ -66,6 +70,16 @@ curl localhost:8000/audit -H "X-API-Key: $KEY"
 Docker: `docker compose up --build` (seeds demo data on first start via
 `SEED_DEMO=1`, see compose file; check logs for the API key).
 
+## Channels
+
+- **Web/API chat** — `POST /employees/{id}/chat`.
+- **Official WhatsApp** — the business's own number via WhatsApp Business
+  Platform (Cloud API): per-tenant channel config (phone_number_id, WABA,
+  verify token, access token by env-var name, assigned employee), signed
+  webhook with dedupe, grounded replies, escalation that pauses the bot
+  until a human resumes it, and template messages outside the 24h window.
+  Full setup: [docs/WHATSAPP.md](docs/WHATSAPP.md).
+
 ## Admin API (all need `X-API-Key`, except bootstrap)
 
 | Endpoint | Purpose |
@@ -75,6 +89,10 @@ Docker: `docker compose up --build` (seeds demo data on first start via
 | `GET/POST /connectors`, `PATCH/DELETE /connectors/{id}` | Manage data connectors + mappings |
 | `GET /connectors/{id}/health` | Test a client data connection |
 | `POST /employees/{id}/chat` | Talk to an employee (`question`, optional `contact`) |
+| `GET/POST /channels`, `GET/PATCH/DELETE /channels/{id}` | WhatsApp channel config per tenant (token by env-var name) |
+| `POST /channels/{id}/send-template` | Approved template message (outside 24h window) |
+| `GET /conversations`, `POST /conversations/{id}/resume` | WhatsApp conversations; resume bot after human handoff |
+| `GET/POST /webhooks/whatsapp` | Meta webhook (verify-token handshake + signed events; no API key) |
 | `GET /leads`, `GET /audit` | Booking leads and audit trail |
 
 Example — move an employee to a client's existing Postgres table by config:
@@ -96,24 +114,27 @@ Secrets are referenced by environment-variable **name** (`dsn_env`,
 ## Tests
 
 ```bash
-.venv/bin/python -m unittest discover -s tests -v   # 12 tests
+.venv/bin/python -m unittest discover -s tests -v   # 22 tests
 ```
 
 Covers tenant isolation, immediate config change, field remapping changing
 results, grounded answer + refusal, price filtering, write allowed/denied +
-audit, API-key auth, SQL/REST connectors, and the HTTP API end to end.
+audit, API-key auth, SQL/REST connectors, the HTTP API end to end, and the
+WhatsApp channel: webhook verification, signature check, grounded reply
+payload, dedupe, unknown number, escalation stop/resume, template shape.
 
 ## Docs
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — components, tenancy, runtime
 - [docs/CONNECTORS.md](docs/CONNECTORS.md) — mapping spec, adding connectors, security
+- [docs/WHATSAPP.md](docs/WHATSAPP.md) — Meta setup, webhook, 24h window, templates, handoff
 - [docs/CI.md](docs/CI.md) — CI workflow (add manually; see note there)
 
 ## Roadmap
 
-WhatsApp/Instagram channels, admin web UI, Postgres platform DB, scheduled
-marketing/SEO employees, per-employee eval sets, human handoff inbox,
-usage metering per tenant.
+Telegram/Messenger/web-widget channels (same adapter pattern as WhatsApp),
+admin web UI, Postgres platform DB, scheduled marketing/SEO employees,
+per-employee eval sets, human handoff inbox, usage metering per tenant.
 
 ## Honest limitations
 
