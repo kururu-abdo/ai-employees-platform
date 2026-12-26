@@ -93,6 +93,7 @@ class PlatformTest(unittest.TestCase):
         self.assertIsNone(self.store.tenant_for_key(""))
 
     def test_sql_connector_readonly_and_mapping(self):
+        os.environ["CONNECTOR_ALLOWED_DIRS"] = self.tmp.name
         client_db = os.path.join(self.tmp.name, "client.db")
         conn = sqlite3.connect(client_db)
         conn.execute("CREATE TABLE listings (listing_id TEXT, name_ar TEXT, "
@@ -119,10 +120,12 @@ class PlatformTest(unittest.TestCase):
             def __exit__(self, *a): pass
 
         c = build_connector({"type": "rest",
-                             "config": {"url": "https://example.invalid/api",
+                             "config": {"url": "https://client.example.com/api",
                                         "items_path": "data.items"},
                              "mapping": MAPPING})
-        with patch("app.connectors.urllib.request.urlopen", return_value=Resp()):
+        public = [(2, 1, 6, "", ("93.184.216.34", 443))]
+        with patch("app.connectors.socket.getaddrinfo", return_value=public), \
+                patch("app.connectors.urllib.request.urlopen", return_value=Resp()):
             hits = c.search(["رست"])
         self.assertEqual(hits[0]["id"], "R1")
 
@@ -133,6 +136,7 @@ class ApiTest(unittest.TestCase):
             from fastapi.testclient import TestClient
         except ImportError:
             self.skipTest("fastapi not installed")
+        os.environ["ALLOW_UNAUTHENTICATED_BOOTSTRAP"] = "1"  # dev bootstrap in tests
         os.environ["PLATFORM_DB"] = os.path.join(tempfile.mkdtemp(), "api.db")
         import importlib
         import app.main as main
