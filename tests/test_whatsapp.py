@@ -44,6 +44,7 @@ class WhatsAppApiTest(unittest.TestCase):
             from fastapi.testclient import TestClient
         except ImportError:
             self.skipTest("fastapi not installed")
+        os.environ["ALLOW_UNAUTHENTICATED_BOOTSTRAP"] = "1"  # dev bootstrap in tests
         os.environ["PLATFORM_DB"] = os.path.join(tempfile.mkdtemp(), "wa.db")
         os.environ["WHATSAPP_APP_SECRET"] = APP_SECRET
         import importlib
