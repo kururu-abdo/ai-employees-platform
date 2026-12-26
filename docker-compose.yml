@@ -1,0 +1,9 @@
+services:
+  api:
+    build: .
+    ports: ["8000:8000"]
+    environment:
+      SEED_DEMO: "1"
+      # LLM_API_KEY: set in your shell/.env to enable LLM rewriting
+    volumes: ["platform-data:/data"]
+volumes: {platform-data: {}}
