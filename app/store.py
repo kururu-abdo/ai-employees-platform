@@ -5,11 +5,13 @@ scoped to a tenant; all lookups require tenant_id so cross-tenant access is
 impossible through this layer.
 """
 import calendar
+import copy
 import datetime
 import hashlib
 import json
 import secrets
 import sqlite3
+import threading
 import time
 import uuid
 
@@ -19,6 +21,8 @@ COMPANY_STATUSES = {"active", "suspended"}
 CONTRACT_STATUSES = {"draft", "active", "paused", "ended"}
 SUBSCRIPTION_STATUSES = {"active", "past_due", "cancelled"}
 INVOICE_STATUSES = {"unpaid", "paid"}
+CHANNELS = {"web", "whatsapp", "telegram", "messenger"}
+CONNECTOR_TYPES = {"csv", "sql", "rest"}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tenants (
@@ -95,9 +99,23 @@ CREATE TABLE IF NOT EXISTS invoices (
   status TEXT NOT NULL DEFAULT 'unpaid',
   issued_date TEXT NOT NULL, due_date TEXT NOT NULL, paid_at REAL,
   created_at REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_employees_tenant ON employees(tenant_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_connectors_tenant ON connectors(tenant_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_audit_tenant ON audit_log(tenant_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_leads_tenant ON leads(tenant_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_tenant_emp ON messages(tenant_id, employee_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_channels_tenant ON channels(tenant_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_conversations_tenant ON conversations(tenant_id, last_message_at DESC);
+CREATE INDEX IF NOT EXISTS idx_tasks_tenant_emp ON employee_tasks(tenant_id, employee_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_contracts_tenant ON contracts(tenant_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_subscriptions_tenant ON subscriptions(tenant_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_invoices_tenant ON invoices(tenant_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_invoices_sub_period ON invoices(subscription_id, period_start);
+CREATE INDEX IF NOT EXISTS idx_tenants_api_key_hash ON tenants(api_key_hash);
 """
 
 # Columns added after first release; applied to existing DBs on open.
+LEAD_COLUMNS = {"idempotency_key": "TEXT"}
 TENANT_COLUMNS = {"sector": "TEXT NOT NULL DEFAULT ''",
                   "contact": "TEXT NOT NULL DEFAULT ''",
                   "status": "TEXT NOT NULL DEFAULT 'active'"}
@@ -105,6 +123,21 @@ TENANT_COLUMNS = {"sector": "TEXT NOT NULL DEFAULT ''",
 
 def _id():
     return uuid.uuid4().hex[:16]
+
+
+_SECRET_HINT = ("password", "secret", "token", "api_key", "dsn", "credential")
+
+
+def _sanitize(value):
+    """Strip secret-looking values before they reach the audit log."""
+    if isinstance(value, dict):
+        return {k: ("[redacted]" if any(h in str(k).lower()
+                                        for h in _SECRET_HINT)
+                    and not str(k).endswith("_env") else _sanitize(v))
+                for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize(v) for v in value]
+    return value
 
 
 def hash_key(key: str) -> str:
@@ -127,16 +160,136 @@ def _add_month(d):
     return datetime.date(year, month, day)
 
 
+def _page(limit, offset):
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        limit = 100
+    try:
+        offset = int(offset)
+    except (TypeError, ValueError):
+        offset = 0
+    return max(1, min(limit, 500)), max(0, offset)
+
+
+def _validate_employee_data(data):
+    if "role" in data and data["role"] not in ROLES:
+        raise ValueError(f"role must be one of {sorted(ROLES)}")
+    for k, allowed in (("channels", CHANNELS), ("allowed_tools", TOOLS)):
+        if k in data and data[k] is not None:
+            if not isinstance(data[k], list) or len(data[k]) > 16:
+                raise ValueError(f"{k} must be a list of at most 16 items")
+            bad = [v for v in data[k] if v not in allowed]
+            if bad:
+                raise ValueError(f"{k} contains unsupported values: {bad}")
+
+
 class Store:
     def __init__(self, path="platform.db"):
-        self.conn = sqlite3.connect(path, check_same_thread=False)
+        # One connection shared across FastAPI threadpool threads: every
+        # public operation runs under an RLock (re-entrant for nested calls
+        # like create_employee -> create_task -> audit).
+        self._lock = threading.RLock()
+        self._tx_depth = 0
+        self._cache = {}
+        self._cache_ttl = 5.0
+        self.conn = sqlite3.connect(path, check_same_thread=False, timeout=10)
         self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA busy_timeout=5000")
+        self.conn.execute("PRAGMA foreign_keys=ON")
+        self.conn.execute("PRAGMA synchronous=NORMAL")
         self.conn.executescript(SCHEMA)
         existing = {r[1] for r in self.conn.execute("PRAGMA table_info(tenants)")}
         for col, decl in TENANT_COLUMNS.items():
             if col not in existing:
                 self.conn.execute(f"ALTER TABLE tenants ADD COLUMN {col} {decl}")
-        self.conn.commit()
+        lead_cols = {r[1] for r in self.conn.execute("PRAGMA table_info(leads)")}
+        for col, decl in LEAD_COLUMNS.items():
+            if col not in lead_cols:
+                self.conn.execute(f"ALTER TABLE leads ADD COLUMN {col} {decl}")
+        self.conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_leads_idempotency "
+            "ON leads(tenant_id, idempotency_key) "
+            "WHERE idempotency_key IS NOT NULL")
+        self._commit()
+        # Serialize whole public operations on the shared connection.
+        # RLock: nested public calls (create -> audit) re-enter safely.
+        import functools
+        for _name in dir(type(self)):
+            if _name.startswith("_"):
+                continue
+            _fn = getattr(self, _name)
+            if callable(_fn):
+                def _wrap(fn):
+                    @functools.wraps(fn)
+                    def _locked(*a, **kw):
+                        with self._lock:
+                            return fn(*a, **kw)
+                    return _locked
+                setattr(self, _name, _wrap(_fn))
+        # Multi-write operations commit once or roll back together.
+        for _name in ("create_tenant", "create_employee", "update_employee",
+                      "create_subscription", "delete_subscription",
+                      "generate_invoice", "mark_invoice_paid",
+                      "create_channel", "update_company"):
+            _fn = getattr(self, _name)
+            def _tx_wrap(fn):
+                @functools.wraps(fn)
+                def _in_tx(*a, **kw):
+                    with self.transaction():
+                        return fn(*a, **kw)
+                return _in_tx
+            setattr(self, _name, _tx_wrap(_fn))
+
+    # -- concurrency / transactions / cache -------------------------------
+    def _commit(self):
+        if self._tx_depth == 0:
+            self.conn.commit()
+
+    def transaction(self):
+        """Context manager: multi-write operations commit once or roll back."""
+        store = self
+        class _Tx:
+            def __enter__(self):
+                store._lock.acquire()
+                if store._tx_depth == 0:
+                    store.conn.execute("BEGIN IMMEDIATE")
+                store._tx_depth += 1
+                return store
+            def __exit__(self, exc_type, exc, tb):
+                store._tx_depth -= 1
+                try:
+                    if store._tx_depth == 0:
+                        if exc_type:
+                            store.conn.rollback()
+                        else:
+                            store.conn.commit()
+                finally:
+                    store._lock.release()
+                return False
+        return _Tx()
+
+    def _cache_get(self, key):
+        hit = self._cache.get(key)
+        if hit and time.monotonic() - hit[0] < self._cache_ttl:
+            return copy.deepcopy(hit[1])
+        return None
+
+    def _cache_put(self, key, value):
+        if value is not None:
+            self._cache[key] = (time.monotonic(), copy.deepcopy(value))
+        return value
+
+    def _cache_drop(self, *prefixes):
+        for key in list(self._cache):
+            if any(key[:len(p)] == p for p in prefixes):
+                del self._cache[key]
+
+    def ping(self):
+        with self._lock:
+            self.conn.execute("SELECT 1").fetchone()
+        return True
 
     # -- tenants / companies / auth --------------------------------------
     def create_tenant(self, name, sector="", contact="", status="active"):
@@ -147,7 +300,7 @@ class Store:
             "INSERT INTO tenants (id,name,api_key_hash,created_at,sector,contact,status)"
             " VALUES (?,?,?,?,?,?,?)",
             (tid, name, hash_key(key), time.time(), sector, contact, status))
-        self.conn.commit()
+        self._commit()
         self.audit(tid, "system", "tenant.created", {"name": name})
         company = self.get_company(tid)
         company["api_key"] = key  # shown once
@@ -164,9 +317,11 @@ class Store:
             "SELECT * FROM tenants WHERE id=?", (tenant_id,)).fetchone()
         return self._company(row) if row else None
 
-    def list_companies(self):
+    def list_companies(self, limit=100, offset=0):
+        limit, offset = _page(limit, offset)
         rows = self.conn.execute(
-            "SELECT * FROM tenants ORDER BY created_at").fetchall()
+            "SELECT * FROM tenants ORDER BY created_at LIMIT ? OFFSET ?",
+            (limit, offset)).fetchall()
         return [self._company(r) for r in rows]
 
     def update_company(self, tenant_id, data, actor="developer"):
@@ -182,7 +337,7 @@ class Store:
             vals.append(tenant_id)
             self.conn.execute(
                 f"UPDATE tenants SET {','.join(sets)} WHERE id=?", vals)
-            self.conn.commit()
+            self._commit()
         self.audit(tenant_id, actor, "company.updated",
                    {"changed": sorted(data.keys()),
                     "status": data.get("status")})
@@ -191,27 +346,35 @@ class Store:
     def tenant_for_key(self, key):
         if not key:
             return None
+        digest = hash_key(key)
         row = self.conn.execute(
-            "SELECT * FROM tenants WHERE api_key_hash=?", (hash_key(key),)).fetchone()
-        return dict(row) if row else None
+            "SELECT * FROM tenants WHERE api_key_hash=?", (digest,)).fetchone()
+        if not row:
+            return None
+        import hmac as _hmac
+        if not _hmac.compare_digest(row["api_key_hash"], digest):
+            return None
+        return dict(row)
 
     # -- audit ----------------------------------------------------------
     def audit(self, tenant_id, actor, action, detail=None):
         self.conn.execute(
             "INSERT INTO audit_log VALUES (?,?,?,?,?,?)",
-            (_id(), tenant_id, actor, action, json.dumps(detail or {}), time.time()))
-        self.conn.commit()
+            (_id(), tenant_id, actor, action,
+             json.dumps(_sanitize(detail or {})), time.time()))
+        self._commit()
 
-    def list_audit(self, tenant_id, limit=100):
+    def list_audit(self, tenant_id, limit=100, offset=0):
+        limit, offset = _page(limit, offset)
         rows = self.conn.execute(
-            "SELECT * FROM audit_log WHERE tenant_id=? ORDER BY created_at DESC LIMIT ?",
-            (tenant_id, limit)).fetchall()
+            "SELECT * FROM audit_log WHERE tenant_id=? ORDER BY created_at DESC "
+            "LIMIT ? OFFSET ?", (tenant_id, limit, offset)).fetchall()
         return [self._row(r) for r in rows]
 
     # -- employees ------------------------------------------------------
     def create_employee(self, tenant_id, data):
-        if data.get("role", "customer_service") not in ROLES:
-            raise ValueError(f"role must be one of {sorted(ROLES)}")
+        _validate_employee_data({"role": data.get("role", "customer_service"),
+                                 **data})
         eid, now = _id(), time.time()
         self.conn.execute(
             "INSERT INTO employees VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -222,29 +385,36 @@ class Store:
              1 if data.get("allow_writes") else 0,
              1 if data.get("active", True) else 0,
              data.get("connector_id"), now, now))
-        self.conn.commit()
         self.audit(tenant_id, "admin", "employee.created", {"employee_id": eid})
         for task in data.get("tasks") or []:
             if task.get("title"):
                 self.create_task(tenant_id, eid, task)
+        self._commit()
         return self.get_employee(tenant_id, eid)
 
     def get_employee(self, tenant_id, eid):
+        if not eid:
+            return None
+        cached = self._cache_get(("employee", tenant_id, eid))
+        if cached is not None:
+            return cached
         row = self.conn.execute(
             "SELECT * FROM employees WHERE id=? AND tenant_id=?", (eid, tenant_id)).fetchone()
-        return self._employee(row) if row else None
+        emp = self._employee(row) if row else None
+        return self._cache_put(("employee", tenant_id, eid), emp)
 
-    def list_employees(self, tenant_id):
+    def list_employees(self, tenant_id, limit=100, offset=0):
+        limit, offset = _page(limit, offset)
         rows = self.conn.execute(
-            "SELECT * FROM employees WHERE tenant_id=? ORDER BY created_at", (tenant_id,)).fetchall()
-        return [self._employee(r) for r in rows]
+            "SELECT * FROM employees WHERE tenant_id=? ORDER BY created_at "
+            "LIMIT ? OFFSET ?", (tenant_id, limit, offset)).fetchall()
+        return self._employees_with_tasks(rows)
 
     def update_employee(self, tenant_id, eid, data):
         emp = self.get_employee(tenant_id, eid)
         if not emp:
             return None
-        if "role" in data and data["role"] not in ROLES:
-            raise ValueError(f"role must be one of {sorted(ROLES)}")
+        _validate_employee_data(data)
         fields = {"name": "name", "role": "role", "instructions": "instructions",
                   "model": "model", "connector_id": "connector_id"}
         sets, vals = [], []
@@ -261,55 +431,71 @@ class Store:
             sets.append("updated_at=?"); vals += [time.time(), eid, tenant_id]
             self.conn.execute(
                 f"UPDATE employees SET {','.join(sets)} WHERE id=? AND tenant_id=?", vals)
-            self.conn.commit()
+            self._commit()
         if "tasks" in data and data["tasks"] is not None:
             # Replace-all semantics for the dashboard task editor.
             self.conn.execute(
                 "DELETE FROM employee_tasks WHERE tenant_id=? AND employee_id=?",
                 (tenant_id, eid))
-            self.conn.commit()
+            self._commit()
             for task in data["tasks"]:
                 if task.get("title"):
                     self.create_task(tenant_id, eid, task)
         self.audit(tenant_id, "admin", "employee.updated",
                    {"employee_id": eid, "changed": sorted(data.keys())})
+        self._cache_drop(("employee", tenant_id, eid))
         return self.get_employee(tenant_id, eid)
 
     def delete_employee(self, tenant_id, eid):
         cur = self.conn.execute(
             "DELETE FROM employees WHERE id=? AND tenant_id=?", (eid, tenant_id))
-        self.conn.commit()
+        self._commit()
         if cur.rowcount:
             self.audit(tenant_id, "admin", "employee.deleted", {"employee_id": eid})
+            self._cache_drop(("employee", tenant_id, eid))
         return bool(cur.rowcount)
 
     # -- connectors -----------------------------------------------------
     def create_connector(self, tenant_id, data):
+        from .connectors import validate_connector_config
+        validate_connector_config(data.get("type"), data.get("config", {}),
+                                  data.get("mapping", {}))
         cid, now = _id(), time.time()
         self.conn.execute(
             "INSERT INTO connectors VALUES (?,?,?,?,?,?,?,?)",
             (cid, tenant_id, data["name"], data["type"],
              json.dumps(data.get("config", {})), json.dumps(data.get("mapping", {})),
              now, now))
-        self.conn.commit()
+        self._commit()
         self.audit(tenant_id, "admin", "connector.created", {"connector_id": cid})
         return self.get_connector(tenant_id, cid)
 
     def get_connector(self, tenant_id, cid):
         if not cid:
             return None
+        cached = self._cache_get(("connector", tenant_id, cid))
+        if cached is not None:
+            return cached
         row = self.conn.execute(
             "SELECT * FROM connectors WHERE id=? AND tenant_id=?", (cid, tenant_id)).fetchone()
-        return self._connector(row) if row else None
+        conn = self._connector(row) if row else None
+        return self._cache_put(("connector", tenant_id, cid), conn)
 
-    def list_connectors(self, tenant_id):
+    def list_connectors(self, tenant_id, limit=100, offset=0):
+        limit, offset = _page(limit, offset)
         rows = self.conn.execute(
-            "SELECT * FROM connectors WHERE tenant_id=? ORDER BY created_at", (tenant_id,)).fetchall()
+            "SELECT * FROM connectors WHERE tenant_id=? ORDER BY created_at "
+            "LIMIT ? OFFSET ?", (tenant_id, limit, offset)).fetchall()
         return [self._connector(r) for r in rows]
 
     def update_connector(self, tenant_id, cid, data):
-        if not self.get_connector(tenant_id, cid):
+        existing = self.get_connector(tenant_id, cid)
+        if not existing:
             return None
+        from .connectors import clear_connector_cache, validate_connector_config
+        validate_connector_config(
+            existing["type"], data.get("config", existing["config"]),
+            data.get("mapping", existing["mapping"]))
         sets, vals = [], []
         if "name" in data:
             sets.append("name=?"); vals.append(data["name"])
@@ -320,31 +506,51 @@ class Store:
             sets.append("updated_at=?"); vals += [time.time(), cid, tenant_id]
             self.conn.execute(
                 f"UPDATE connectors SET {','.join(sets)} WHERE id=? AND tenant_id=?", vals)
-            self.conn.commit()
+            self._commit()
         self.audit(tenant_id, "admin", "connector.updated",
                    {"connector_id": cid, "changed": sorted(data.keys())})
+        self._cache_drop(("connector", tenant_id, cid))
+        from .connectors import clear_connector_cache
+        clear_connector_cache()  # mapping/config change = new data path now
         return self.get_connector(tenant_id, cid)
 
     def delete_connector(self, tenant_id, cid):
         cur = self.conn.execute(
             "DELETE FROM connectors WHERE id=? AND tenant_id=?", (cid, tenant_id))
-        self.conn.commit()
+        self._commit()
         if cur.rowcount:
             self.audit(tenant_id, "admin", "connector.deleted", {"connector_id": cid})
+            self._cache_drop(("connector", tenant_id, cid))
+            from .connectors import clear_connector_cache
+            clear_connector_cache()
         return bool(cur.rowcount)
 
     # -- leads / messages ----------------------------------------------
-    def create_lead(self, tenant_id, employee_id, record_id, contact, note):
+    def create_lead(self, tenant_id, employee_id, record_id, contact, note,
+                    idempotency_key=None):
+        if idempotency_key:
+            row = self.conn.execute(
+                "SELECT * FROM leads WHERE tenant_id=? AND idempotency_key=?",
+                (tenant_id, idempotency_key)).fetchone()
+            if row:
+                d = dict(row)
+                return {"id": d["id"], "record_id": d["record_id"],
+                        "contact": d["contact"], "note": d["note"],
+                        "duplicate": True}
         lid = _id()
         self.conn.execute(
-            "INSERT INTO leads VALUES (?,?,?,?,?,?,?)",
-            (lid, tenant_id, employee_id, record_id, contact, note, time.time()))
-        self.conn.commit()
+            "INSERT INTO leads (id,tenant_id,employee_id,record_id,contact,"
+            "note,created_at,idempotency_key) VALUES (?,?,?,?,?,?,?,?)",
+            (lid, tenant_id, employee_id, record_id, contact, note,
+             time.time(), idempotency_key))
+        self._commit()
         return {"id": lid, "record_id": record_id, "contact": contact, "note": note}
 
-    def list_leads(self, tenant_id):
+    def list_leads(self, tenant_id, limit=100, offset=0):
+        limit, offset = _page(limit, offset)
         rows = self.conn.execute(
-            "SELECT * FROM leads WHERE tenant_id=? ORDER BY created_at DESC", (tenant_id,)).fetchall()
+            "SELECT * FROM leads WHERE tenant_id=? ORDER BY created_at DESC "
+            "LIMIT ? OFFSET ?", (tenant_id, limit, offset)).fetchall()
         return [self._row(r) for r in rows]
 
     def log_message(self, tenant_id, employee_id, question, answer, citations):
@@ -352,7 +558,7 @@ class Store:
             "INSERT INTO messages VALUES (?,?,?,?,?,?,?)",
             (_id(), tenant_id, employee_id, question, answer,
              json.dumps(citations), time.time()))
-        self.conn.commit()
+        self._commit()
 
     # -- channels (WhatsApp) ---------------------------------------------
     # Access tokens are never stored: access_token_env names the env var
@@ -374,7 +580,7 @@ class Store:
              data["employee_id"], 1 if data.get("active", True) else 0,
              data.get("template_name", ""), data.get("template_language", "ar"),
              now, now))
-        self.conn.commit()
+        self._commit()
         self.audit(tenant_id, "admin", "channel.created",
                    {"channel_id": cid, "type": "whatsapp",
                     "phone_number_id": data["phone_number_id"]})
@@ -386,10 +592,11 @@ class Store:
             (cid, tenant_id)).fetchone()
         return self._channel(row) if row else None
 
-    def list_channels(self, tenant_id):
+    def list_channels(self, tenant_id, limit=100, offset=0):
+        limit, offset = _page(limit, offset)
         rows = self.conn.execute(
-            "SELECT * FROM channels WHERE tenant_id=? ORDER BY created_at",
-            (tenant_id,)).fetchall()
+            "SELECT * FROM channels WHERE tenant_id=? ORDER BY created_at "
+            "LIMIT ? OFFSET ?", (tenant_id, limit, offset)).fetchall()
         return [self._channel(r) for r in rows]
 
     def update_channel(self, tenant_id, cid, data):
@@ -416,7 +623,7 @@ class Store:
             self.conn.execute(
                 f"UPDATE channels SET {','.join(sets)} WHERE id=? AND tenant_id=?",
                 vals)
-            self.conn.commit()
+            self._commit()
         self.audit(tenant_id, "admin", "channel.updated",
                    {"channel_id": cid, "changed": sorted(data.keys())})
         return self.get_channel(tenant_id, cid)
@@ -424,7 +631,7 @@ class Store:
     def delete_channel(self, tenant_id, cid):
         cur = self.conn.execute(
             "DELETE FROM channels WHERE id=? AND tenant_id=?", (cid, tenant_id))
-        self.conn.commit()
+        self._commit()
         if cur.rowcount:
             self.audit(tenant_id, "admin", "channel.deleted", {"channel_id": cid})
         return bool(cur.rowcount)
@@ -450,6 +657,8 @@ class Store:
     def _channel(r):
         d = dict(r)
         d["active"] = bool(d["active"])
+        if d.get("verify_token"):
+            d["verify_token"] = "********"  # never echo secrets via API
         return d
 
     # -- conversations / dedupe ------------------------------------------
@@ -458,7 +667,7 @@ class Store:
         cur = self.conn.execute(
             "INSERT OR IGNORE INTO processed_messages VALUES (?,?,?,?)",
             (external_id, tenant_id, channel_id, time.time()))
-        self.conn.commit()
+        self._commit()
         return bool(cur.rowcount)
 
     def get_or_create_conversation(self, tenant_id, employee_id, channel_id,
@@ -471,7 +680,7 @@ class Store:
             self.conn.execute(
                 "UPDATE conversations SET last_message_at=? WHERE id=?",
                 (now, row["id"]))
-            self.conn.commit()
+            self._commit()
             return self._conversation(self.conn.execute(
                 "SELECT * FROM conversations WHERE id=?", (row["id"],)).fetchone())
         cid = _id()
@@ -479,7 +688,7 @@ class Store:
             "INSERT INTO conversations VALUES (?,?,?,?,?,?,?,?,?)",
             (cid, tenant_id, employee_id, channel_id, channel_type,
              customer_id, 0, now, now))
-        self.conn.commit()
+        self._commit()
         return self.get_conversation(tenant_id, cid)
 
     def get_conversation(self, tenant_id, cid):
@@ -488,17 +697,19 @@ class Store:
             (cid, tenant_id)).fetchone()
         return self._conversation(row) if row else None
 
-    def list_conversations(self, tenant_id):
+    def list_conversations(self, tenant_id, limit=100, offset=0):
+        limit, offset = _page(limit, offset)
         rows = self.conn.execute(
             "SELECT * FROM conversations WHERE tenant_id=? "
-            "ORDER BY last_message_at DESC", (tenant_id,)).fetchall()
+            "ORDER BY last_message_at DESC LIMIT ? OFFSET ?",
+            (tenant_id, limit, offset)).fetchall()
         return [self._conversation(r) for r in rows]
 
     def set_conversation_needs_human(self, conversation_id, flag):
         self.conn.execute(
             "UPDATE conversations SET needs_human=? WHERE id=?",
             (1 if flag else 0, conversation_id))
-        self.conn.commit()
+        self._commit()
 
     def resume_conversation(self, tenant_id, cid):
         conv = self.get_conversation(tenant_id, cid)
@@ -514,7 +725,7 @@ class Store:
         self.conn.execute(
             "INSERT INTO conversation_messages VALUES (?,?,?,?,?,?)",
             (_id(), conversation_id, direction, body, external_id, time.time()))
-        self.conn.commit()
+        self._commit()
 
     def conversation_history(self, conversation_id, limit=20):
         rows = self.conn.execute(
@@ -538,9 +749,10 @@ class Store:
             (tid, tenant_id, employee_id, data["title"],
              data.get("description", ""), data.get("trigger_note", ""),
              1 if data.get("enabled", True) else 0, now, now))
-        self.conn.commit()
+        self._commit()
         self.audit(tenant_id, actor, "task.created",
                    {"employee_id": employee_id, "task_id": tid})
+        self._cache_drop(("employee", tenant_id, employee_id))
         return self.get_task(tenant_id, employee_id, tid)
 
     def get_task(self, tenant_id, employee_id, task_id):
@@ -572,20 +784,22 @@ class Store:
             self.conn.execute(
                 f"UPDATE employee_tasks SET {','.join(sets)} "
                 "WHERE id=? AND tenant_id=? AND employee_id=?", vals)
-            self.conn.commit()
+            self._commit()
         self.audit(tenant_id, actor, "task.updated",
                    {"employee_id": employee_id, "task_id": task_id,
                     "changed": sorted(data.keys())})
+        self._cache_drop(("employee", tenant_id, employee_id))
         return self.get_task(tenant_id, employee_id, task_id)
 
     def delete_task(self, tenant_id, employee_id, task_id, actor="admin"):
         cur = self.conn.execute(
             "DELETE FROM employee_tasks WHERE id=? AND tenant_id=? AND employee_id=?",
             (task_id, tenant_id, employee_id))
-        self.conn.commit()
+        self._commit()
         if cur.rowcount:
             self.audit(tenant_id, actor, "task.deleted",
                        {"employee_id": employee_id, "task_id": task_id})
+            self._cache_drop(("employee", tenant_id, employee_id))
         return bool(cur.rowcount)
 
     @staticmethod
@@ -611,7 +825,7 @@ class Store:
              data.get("end_date", ""), float(data.get("monthly_price", 0)),
              data.get("currency", "SAR"), data.get("status", "draft"),
              data.get("terms", ""), now, now))
-        self.conn.commit()
+        self._commit()
         self.audit(tenant_id, actor, "contract.created", {"contract_id": cid})
         return self.get_contract(tenant_id, cid)
 
@@ -621,19 +835,20 @@ class Store:
             (cid, tenant_id)).fetchone()
         return dict(row) if row else None
 
-    def list_contracts(self, tenant_id=None):
+    def list_contracts(self, tenant_id=None, limit=100, offset=0):
+        limit, offset = _page(limit, offset)
         if tenant_id:
             rows = self.conn.execute(
                 "SELECT c.*, t.name AS company_name, e.name AS employee_name "
                 "FROM contracts c JOIN tenants t ON t.id=c.tenant_id "
                 "LEFT JOIN employees e ON e.id=c.employee_id "
-                "WHERE c.tenant_id=? ORDER BY c.created_at", (tenant_id,)).fetchall()
+                "WHERE c.tenant_id=? ORDER BY c.created_at LIMIT ? OFFSET ?", (tenant_id, limit, offset)).fetchall()
         else:
             rows = self.conn.execute(
                 "SELECT c.*, t.name AS company_name, e.name AS employee_name "
                 "FROM contracts c JOIN tenants t ON t.id=c.tenant_id "
                 "LEFT JOIN employees e ON e.id=c.employee_id "
-                "ORDER BY c.created_at").fetchall()
+                "ORDER BY c.created_at LIMIT ? OFFSET ?", (limit, offset)).fetchall()
         return [dict(r) for r in rows]
 
     def find_contract(self, cid):
@@ -661,7 +876,7 @@ class Store:
             self.conn.execute(
                 f"UPDATE contracts SET {','.join(sets)} WHERE id=? AND tenant_id=?",
                 vals)
-            self.conn.commit()
+            self._commit()
         self.audit(tenant_id, actor, "contract.updated",
                    {"contract_id": cid, "changed": sorted(data.keys()),
                     "status": data.get("status")})
@@ -670,7 +885,7 @@ class Store:
     def delete_contract(self, tenant_id, cid, actor="developer"):
         cur = self.conn.execute(
             "DELETE FROM contracts WHERE id=? AND tenant_id=?", (cid, tenant_id))
-        self.conn.commit()
+        self._commit()
         if cur.rowcount:
             self.audit(tenant_id, actor, "contract.deleted", {"contract_id": cid})
         return bool(cur.rowcount)
@@ -691,7 +906,7 @@ class Store:
              float(data.get("monthly_price", 0)), data.get("currency", "SAR"),
              "monthly", data.get("status", "active"),
              start.isoformat(), end.isoformat(), end.isoformat(), now, now))
-        self.conn.commit()
+        self._commit()
         self.audit(tenant_id, actor, "subscription.created",
                    {"subscription_id": sid, "plan": data["plan_name"]})
         sub = self.get_subscription(tenant_id, sid)
@@ -705,16 +920,17 @@ class Store:
             (sid, tenant_id)).fetchone()
         return dict(row) if row else None
 
-    def list_subscriptions(self, tenant_id=None):
+    def list_subscriptions(self, tenant_id=None, limit=100, offset=0):
+        limit, offset = _page(limit, offset)
         if tenant_id:
             rows = self.conn.execute(
                 "SELECT s.*, t.name AS company_name FROM subscriptions s "
                 "JOIN tenants t ON t.id=s.tenant_id WHERE s.tenant_id=? "
-                "ORDER BY s.created_at", (tenant_id,)).fetchall()
+                "ORDER BY s.created_at LIMIT ? OFFSET ?", (tenant_id, limit, offset)).fetchall()
         else:
             rows = self.conn.execute(
                 "SELECT s.*, t.name AS company_name FROM subscriptions s "
-                "JOIN tenants t ON t.id=s.tenant_id ORDER BY s.created_at").fetchall()
+                "JOIN tenants t ON t.id=s.tenant_id ORDER BY s.created_at LIMIT ? OFFSET ?", (limit, offset)).fetchall()
         return [dict(r) for r in rows]
 
     def find_subscription(self, sid):
@@ -740,7 +956,7 @@ class Store:
             self.conn.execute(
                 f"UPDATE subscriptions SET {','.join(sets)} "
                 "WHERE id=? AND tenant_id=?", vals)
-            self.conn.commit()
+            self._commit()
         self.audit(tenant_id, actor, "subscription.updated",
                    {"subscription_id": sid, "changed": sorted(data.keys()),
                     "status": data.get("status")})
@@ -751,7 +967,7 @@ class Store:
                           (sid, tenant_id))
         cur = self.conn.execute(
             "DELETE FROM subscriptions WHERE id=? AND tenant_id=?", (sid, tenant_id))
-        self.conn.commit()
+        self._commit()
         if cur.rowcount:
             self.audit(tenant_id, actor, "subscription.deleted",
                        {"subscription_id": sid})
@@ -775,7 +991,7 @@ class Store:
              sub["current_period_end"], sub["monthly_price"], sub["currency"],
              "unpaid", today.isoformat(),
              (today + datetime.timedelta(days=7)).isoformat(), None, time.time()))
-        self.conn.commit()
+        self._commit()
         self.audit(tenant_id, actor, "invoice.generated",
                    {"invoice_id": iid, "subscription_id": sid,
                     "amount": sub["monthly_price"]})
@@ -787,20 +1003,21 @@ class Store:
             (iid, tenant_id)).fetchone()
         return dict(row) if row else None
 
-    def list_invoices(self, tenant_id=None):
+    def list_invoices(self, tenant_id=None, limit=100, offset=0):
+        limit, offset = _page(limit, offset)
         if tenant_id:
             rows = self.conn.execute(
                 "SELECT i.*, t.name AS company_name, s.plan_name FROM invoices i "
                 "JOIN tenants t ON t.id=i.tenant_id "
                 "JOIN subscriptions s ON s.id=i.subscription_id "
-                "WHERE i.tenant_id=? ORDER BY i.created_at DESC",
-                (tenant_id,)).fetchall()
+                "WHERE i.tenant_id=? ORDER BY i.created_at DESC LIMIT ? OFFSET ?",
+                (tenant_id, limit, offset)).fetchall()
         else:
             rows = self.conn.execute(
                 "SELECT i.*, t.name AS company_name, s.plan_name FROM invoices i "
                 "JOIN tenants t ON t.id=i.tenant_id "
                 "JOIN subscriptions s ON s.id=i.subscription_id "
-                "ORDER BY i.created_at DESC").fetchall()
+                "ORDER BY i.created_at DESC LIMIT ? OFFSET ?", (limit, offset)).fetchall()
         return [dict(r) for r in rows]
 
     def find_invoice(self, iid):
@@ -816,7 +1033,7 @@ class Store:
             self.conn.execute(
                 "UPDATE invoices SET status='paid', paid_at=? WHERE id=?",
                 (time.time(), iid))
-            self.conn.commit()
+            self._commit()
             self.audit(tenant_id, actor, "invoice.paid",
                        {"invoice_id": iid, "amount": inv["amount"]})
             # Paying clears past_due back to active.
@@ -824,7 +1041,7 @@ class Store:
                 "UPDATE subscriptions SET status='active', updated_at=? "
                 "WHERE id=? AND status='past_due'",
                 (time.time(), inv["subscription_id"]))
-            self.conn.commit()
+            self._commit()
         return self.get_invoice(tenant_id, iid)
 
     def company_block_reason(self, tenant_id):
@@ -839,34 +1056,57 @@ class Store:
         return None
 
     def admin_overview(self):
-        subs = self.list_subscriptions()
-        invoices = self.list_invoices()
+        q = lambda sql: self.conn.execute(sql).fetchone()[0]
         return {
-            "companies": len(self.list_companies()),
-            "active_employees": self.conn.execute(
-                "SELECT COUNT(*) FROM employees WHERE active=1").fetchone()[0],
-            "employees": self.conn.execute(
-                "SELECT COUNT(*) FROM employees").fetchone()[0],
-            "active_contracts": sum(
-                1 for c in self.list_contracts() if c["status"] == "active"),
-            "active_subscriptions": sum(
-                1 for s in subs if s["status"] == "active"),
-            "mrr": sum(s["monthly_price"] for s in subs if s["status"] == "active"),
-            "unpaid_invoices": sum(1 for i in invoices if i["status"] == "unpaid"),
-            "unpaid_amount": sum(i["amount"] for i in invoices
-                                 if i["status"] == "unpaid"),
+            "companies": q("SELECT COUNT(*) FROM tenants"),
+            "active_employees": q(
+                "SELECT COUNT(*) FROM employees WHERE active=1"),
+            "employees": q("SELECT COUNT(*) FROM employees"),
+            "active_contracts": q(
+                "SELECT COUNT(*) FROM contracts WHERE status='active'"),
+            "active_subscriptions": q(
+                "SELECT COUNT(*) FROM subscriptions WHERE status='active'"),
+            "mrr": q("SELECT COALESCE(SUM(monthly_price),0) FROM subscriptions "
+                     "WHERE status='active'"),
+            "unpaid_invoices": q(
+                "SELECT COUNT(*) FROM invoices WHERE status='unpaid'"),
+            "unpaid_amount": q(
+                "SELECT COALESCE(SUM(amount),0) FROM invoices "
+                "WHERE status='unpaid'"),
         }
 
-    def list_all_employees(self):
+    def list_all_employees(self, limit=100, offset=0):
+        limit, offset = _page(limit, offset)
         rows = self.conn.execute(
             "SELECT e.*, t.name AS company_name FROM employees e "
-            "JOIN tenants t ON t.id=e.tenant_id ORDER BY e.created_at").fetchall()
-        out = []
+            "JOIN tenants t ON t.id=e.tenant_id ORDER BY e.created_at "
+            "LIMIT ? OFFSET ?", (limit, offset)).fetchall()
+        return self._employees_with_tasks(rows)
+
+    def _employees_with_tasks(self, rows):
+        """Batch-load tasks for a page of employees (no N+1)."""
+        employees = []
+        ids = []
         for r in rows:
-            d = self._employee(r)
-            d["tasks"] = self.list_tasks(d["tenant_id"], d["id"])
-            out.append(d)
-        return out
+            d = dict(r)
+            d["channels"] = json.loads(d["channels"])
+            d["allowed_tools"] = json.loads(d["allowed_tools"])
+            d["allow_writes"] = bool(d["allow_writes"])
+            d["active"] = bool(d["active"])
+            d["tasks"] = []
+            employees.append(d)
+            ids.append(d["id"])
+        if ids:
+            marks = ",".join("?" * len(ids))
+            task_rows = self.conn.execute(
+                f"SELECT * FROM employee_tasks WHERE employee_id IN ({marks}) "
+                "ORDER BY created_at", ids).fetchall()
+            by_emp = {e["id"]: e for e in employees}
+            for tr in task_rows:
+                task = self._task(tr)
+                if task["employee_id"] in by_emp:
+                    by_emp[task["employee_id"]]["tasks"].append(task)
+        return employees
 
     def find_employee(self, eid):
         row = self.conn.execute(
