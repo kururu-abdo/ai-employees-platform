@@ -49,7 +49,24 @@ def _format_record(r, arabic):
     return " — ".join(bits) + f" [{r.get('id')}]"
 
 
-def _llm_rewrite(employee, question, grounded):
+def build_instructions(employee, tasks):
+    """Employee instructions + enabled duties, as runtime context."""
+    text = employee.get("instructions", "")
+    enabled = [t for t in tasks if t.get("enabled", True)]
+    if enabled:
+        lines = ["مهامك ومسؤولياتك (Your duties):"]
+        for t in enabled:
+            line = f"- {t['title']}"
+            if t.get("description"):
+                line += f": {t['description']}"
+            if t.get("trigger_note"):
+                line += f" ({t['trigger_note']})"
+            lines.append(line)
+        text = (text + "\n" + "\n".join(lines)).strip()
+    return text
+
+
+def _llm_rewrite(employee, question, grounded, instructions=None):
     key = os.environ.get("LLM_API_KEY")
     if not key or employee["model"] == "local-fallback":
         return None
@@ -57,7 +74,7 @@ def _llm_rewrite(employee, question, grounded):
     body = json.dumps({
         "model": employee["model"],
         "messages": [
-            {"role": "system", "content": employee["instructions"] +
+            {"role": "system", "content": (instructions or employee["instructions"]) +
              "\nAnswer ONLY from the records below. Keep citations like [id]. "
              "If records don't answer, say so and offer human escalation."},
             {"role": "user", "content": f"Question: {question}\nRecords:\n{grounded}"},
@@ -77,10 +94,24 @@ def chat(store, tenant_id, employee, question, contact=""):
     """Returns dict(answer, citations, escalated, lead). Raises PermissionError
     only via result flag for denied writes — chat itself never crashes on it."""
     arabic = _is_arabic(question)
+    tasks = store.list_tasks(tenant_id, employee["id"], enabled_only=True)
+    active_tasks = [t["title"] for t in tasks]
+    instructions = build_instructions(employee, tasks)
+    blocked = store.company_block_reason(tenant_id)
+    if blocked:
+        store.audit(tenant_id, f"employee:{employee['id']}", "reply.blocked",
+                    {"reason": blocked})
+        return {"answer": ("عذراً، الخدمة موقوفة مؤقتاً لهذه الجهة. "
+                           "حأصعّد طلبك لفريقنا يتواصل معاك.") if arabic else
+                ("Sorry, this service is temporarily suspended for this "
+                 "company; escalating to our team."),
+                "citations": [], "escalated": True, "lead": None,
+                "active_tasks": active_tasks, "blocked": blocked}
     if not employee["active"]:
         return {"answer": "هذا الموظف موقوف حالياً." if arabic else
                 "This employee is currently inactive.",
-                "citations": [], "escalated": True, "lead": None}
+                "citations": [], "escalated": True, "lead": None,
+                "active_tasks": active_tasks}
 
     connector_row = store.get_connector(tenant_id, employee.get("connector_id"))
     records = []
@@ -122,9 +153,11 @@ def chat(store, tenant_id, employee, question, contact=""):
                    if arabic else
                    "\nDirect booking is not enabled for this employee; I can escalate.")
 
-    rewritten = _llm_rewrite(employee, question, answer) if records else None
+    rewritten = (_llm_rewrite(employee, question, answer, instructions)
+                 if records else None)
     if rewritten:
         answer = rewritten
     store.log_message(tenant_id, employee["id"], question, answer, citations)
     return {"answer": answer, "citations": citations,
-            "escalated": escalated, "lead": lead}
+            "escalated": escalated, "lead": lead,
+            "active_tasks": active_tasks}
