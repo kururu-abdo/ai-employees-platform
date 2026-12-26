@@ -40,6 +40,26 @@ CREATE TABLE IF NOT EXISTS messages (
   id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, employee_id TEXT NOT NULL,
   question TEXT NOT NULL, answer TEXT NOT NULL, citations TEXT NOT NULL DEFAULT '[]',
   created_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS channels (
+  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id),
+  type TEXT NOT NULL DEFAULT 'whatsapp', name TEXT NOT NULL DEFAULT '',
+  phone_number_id TEXT NOT NULL UNIQUE, waba_id TEXT NOT NULL DEFAULT '',
+  verify_token TEXT NOT NULL, access_token_env TEXT NOT NULL,
+  employee_id TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1,
+  template_name TEXT NOT NULL DEFAULT '', template_language TEXT NOT NULL DEFAULT 'ar',
+  created_at REAL NOT NULL, updated_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS conversations (
+  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, employee_id TEXT NOT NULL,
+  channel_id TEXT NOT NULL, channel_type TEXT NOT NULL DEFAULT 'whatsapp',
+  customer_id TEXT NOT NULL, needs_human INTEGER NOT NULL DEFAULT 0,
+  last_message_at REAL NOT NULL, created_at REAL NOT NULL,
+  UNIQUE(channel_id, customer_id));
+CREATE TABLE IF NOT EXISTS conversation_messages (
+  id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, direction TEXT NOT NULL,
+  body TEXT NOT NULL, external_id TEXT, created_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS processed_messages (
+  external_id TEXT PRIMARY KEY, tenant_id TEXT, channel_id TEXT,
+  created_at REAL NOT NULL);
 """
 
 
@@ -220,6 +240,180 @@ class Store:
             (_id(), tenant_id, employee_id, question, answer,
              json.dumps(citations), time.time()))
         self.conn.commit()
+
+    # -- channels (WhatsApp) ---------------------------------------------
+    # Access tokens are never stored: access_token_env names the env var
+    # holding the token. phone_number_id is globally unique so one tenant
+    # cannot claim another tenant's WhatsApp number.
+    def create_channel(self, tenant_id, data):
+        if data.get("type", "whatsapp") != "whatsapp":
+            raise ValueError("only whatsapp channels are supported")
+        if not self.get_employee(tenant_id, data.get("employee_id")):
+            raise ValueError("employee_id must belong to this tenant")
+        if self.channel_by_phone_number_id(data["phone_number_id"]):
+            raise ValueError("phone_number_id already registered")
+        cid, now = _id(), time.time()
+        self.conn.execute(
+            "INSERT INTO channels VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (cid, tenant_id, "whatsapp", data.get("name", ""),
+             data["phone_number_id"], data.get("waba_id", ""),
+             data["verify_token"], data["access_token_env"],
+             data["employee_id"], 1 if data.get("active", True) else 0,
+             data.get("template_name", ""), data.get("template_language", "ar"),
+             now, now))
+        self.conn.commit()
+        self.audit(tenant_id, "admin", "channel.created",
+                   {"channel_id": cid, "type": "whatsapp",
+                    "phone_number_id": data["phone_number_id"]})
+        return self.get_channel(tenant_id, cid)
+
+    def get_channel(self, tenant_id, cid):
+        row = self.conn.execute(
+            "SELECT * FROM channels WHERE id=? AND tenant_id=?",
+            (cid, tenant_id)).fetchone()
+        return self._channel(row) if row else None
+
+    def list_channels(self, tenant_id):
+        rows = self.conn.execute(
+            "SELECT * FROM channels WHERE tenant_id=? ORDER BY created_at",
+            (tenant_id,)).fetchall()
+        return [self._channel(r) for r in rows]
+
+    def update_channel(self, tenant_id, cid, data):
+        if not self.get_channel(tenant_id, cid):
+            return None
+        if "employee_id" in data and not self.get_employee(
+                tenant_id, data["employee_id"]):
+            raise ValueError("employee_id must belong to this tenant")
+        if "phone_number_id" in data:
+            other = self.channel_by_phone_number_id(data["phone_number_id"])
+            if other and other["id"] != cid:
+                raise ValueError("phone_number_id already registered")
+        fields = ("name", "phone_number_id", "waba_id", "verify_token",
+                  "access_token_env", "employee_id", "template_name",
+                  "template_language")
+        sets, vals = [], []
+        for k in fields:
+            if k in data:
+                sets.append(f"{k}=?"); vals.append(data[k])
+        if "active" in data:
+            sets.append("active=?"); vals.append(1 if data["active"] else 0)
+        if sets:
+            sets.append("updated_at=?"); vals += [time.time(), cid, tenant_id]
+            self.conn.execute(
+                f"UPDATE channels SET {','.join(sets)} WHERE id=? AND tenant_id=?",
+                vals)
+            self.conn.commit()
+        self.audit(tenant_id, "admin", "channel.updated",
+                   {"channel_id": cid, "changed": sorted(data.keys())})
+        return self.get_channel(tenant_id, cid)
+
+    def delete_channel(self, tenant_id, cid):
+        cur = self.conn.execute(
+            "DELETE FROM channels WHERE id=? AND tenant_id=?", (cid, tenant_id))
+        self.conn.commit()
+        if cur.rowcount:
+            self.audit(tenant_id, "admin", "channel.deleted", {"channel_id": cid})
+        return bool(cur.rowcount)
+
+    def channel_by_phone_number_id(self, phone_number_id):
+        """Webhook routing lookup (no tenant known yet)."""
+        if not phone_number_id:
+            return None
+        row = self.conn.execute(
+            "SELECT * FROM channels WHERE phone_number_id=?",
+            (str(phone_number_id),)).fetchone()
+        return self._channel(row) if row else None
+
+    def channel_by_verify_token(self, verify_token):
+        if not verify_token:
+            return None
+        row = self.conn.execute(
+            "SELECT * FROM channels WHERE verify_token=? AND active=1",
+            (verify_token,)).fetchone()
+        return self._channel(row) if row else None
+
+    @staticmethod
+    def _channel(r):
+        d = dict(r)
+        d["active"] = bool(d["active"])
+        return d
+
+    # -- conversations / dedupe ------------------------------------------
+    def claim_message(self, external_id, tenant_id=None, channel_id=None):
+        """True first time a webhook message id is seen, False on redelivery."""
+        cur = self.conn.execute(
+            "INSERT OR IGNORE INTO processed_messages VALUES (?,?,?,?)",
+            (external_id, tenant_id, channel_id, time.time()))
+        self.conn.commit()
+        return bool(cur.rowcount)
+
+    def get_or_create_conversation(self, tenant_id, employee_id, channel_id,
+                                   customer_id, channel_type="whatsapp"):
+        row = self.conn.execute(
+            "SELECT * FROM conversations WHERE channel_id=? AND customer_id=?",
+            (channel_id, customer_id)).fetchone()
+        now = time.time()
+        if row:
+            self.conn.execute(
+                "UPDATE conversations SET last_message_at=? WHERE id=?",
+                (now, row["id"]))
+            self.conn.commit()
+            return self._conversation(self.conn.execute(
+                "SELECT * FROM conversations WHERE id=?", (row["id"],)).fetchone())
+        cid = _id()
+        self.conn.execute(
+            "INSERT INTO conversations VALUES (?,?,?,?,?,?,?,?,?)",
+            (cid, tenant_id, employee_id, channel_id, channel_type,
+             customer_id, 0, now, now))
+        self.conn.commit()
+        return self.get_conversation(tenant_id, cid)
+
+    def get_conversation(self, tenant_id, cid):
+        row = self.conn.execute(
+            "SELECT * FROM conversations WHERE id=? AND tenant_id=?",
+            (cid, tenant_id)).fetchone()
+        return self._conversation(row) if row else None
+
+    def list_conversations(self, tenant_id):
+        rows = self.conn.execute(
+            "SELECT * FROM conversations WHERE tenant_id=? "
+            "ORDER BY last_message_at DESC", (tenant_id,)).fetchall()
+        return [self._conversation(r) for r in rows]
+
+    def set_conversation_needs_human(self, conversation_id, flag):
+        self.conn.execute(
+            "UPDATE conversations SET needs_human=? WHERE id=?",
+            (1 if flag else 0, conversation_id))
+        self.conn.commit()
+
+    def resume_conversation(self, tenant_id, cid):
+        conv = self.get_conversation(tenant_id, cid)
+        if not conv:
+            return None
+        self.set_conversation_needs_human(cid, False)
+        self.audit(tenant_id, "admin", "conversation.resumed",
+                   {"conversation_id": cid, "customer_id": conv["customer_id"]})
+        return self.get_conversation(tenant_id, cid)
+
+    def log_conversation_message(self, conversation_id, direction, body,
+                                 external_id=None):
+        self.conn.execute(
+            "INSERT INTO conversation_messages VALUES (?,?,?,?,?,?)",
+            (_id(), conversation_id, direction, body, external_id, time.time()))
+        self.conn.commit()
+
+    def conversation_history(self, conversation_id, limit=20):
+        rows = self.conn.execute(
+            "SELECT * FROM conversation_messages WHERE conversation_id=? "
+            "ORDER BY created_at DESC LIMIT ?", (conversation_id, limit)).fetchall()
+        return [dict(r) for r in reversed(rows)]
+
+    @staticmethod
+    def _conversation(r):
+        d = dict(r)
+        d["needs_human"] = bool(d["needs_human"])
+        return d
 
     # -- helpers --------------------------------------------------------
     @staticmethod
