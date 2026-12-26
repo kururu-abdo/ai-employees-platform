@@ -29,10 +29,21 @@ WhatsApp is the first live channel (official Cloud API); the runtime is
 channel-agnostic, so Telegram/Messenger/web widget adapters plug in the
 same way. See [docs/WHATSAPP.md](docs/WHATSAPP.md).
 
+The **developer dashboard** at `/admin` (Arabic RTL, `ADMIN_API_KEY`
+protected) manages companies, employees and their duties/tasks, contracts,
+and monthly subscriptions/invoices with an MRR overview. See
+[docs/ADMIN.md](docs/ADMIN.md).
+
 ## Key ideas
 
 - **Employees as config**: role, instructions, model, channels, allowed
   tools, write permission, active flag — all editable at runtime.
+- **Duties as config**: each employee has a task list (title, description,
+  trigger, enabled) edited in the dashboard; enabled duties are injected
+  into runtime instructions on every message.
+- **Contracts & subscriptions**: per-company/employee contracts and monthly
+  plans with invoices and MRR (record-keeping, no payment gateway).
+  Suspended companies and inactive subscriptions stop employee replies.
 - **Movable data layer**: connectors (`csv`, `sql`, `rest`) + field mapping
   from client columns to canonical concepts (`property: title, price, city,
   rooms`). Remapping a column changes the data path with zero code change —
@@ -94,6 +105,10 @@ Docker: `docker compose up --build` (seeds demo data on first start via
 | `GET /conversations`, `POST /conversations/{id}/resume` | WhatsApp conversations; resume bot after human handoff |
 | `GET/POST /webhooks/whatsapp` | Meta webhook (verify-token handshake + signed events; no API key) |
 | `GET /leads`, `GET /audit` | Booking leads and audit trail |
+| `GET/POST/PATCH/DELETE /employees/{id}/tasks` | Employee duties |
+| `GET/POST /contracts`, `GET /subscriptions`, `GET /invoices` | Own commercial records |
+| `GET /admin` | Developer dashboard UI (Arabic RTL) |
+| `/admin/overview`, `/admin/companies`, `/admin/employees`, `/admin/contracts`, `/admin/subscriptions`, `/admin/invoices` | Cross-company developer API (`X-Admin-Key`) |
 
 Example — move an employee to a client's existing Postgres table by config:
 
@@ -114,33 +129,39 @@ Secrets are referenced by environment-variable **name** (`dsn_env`,
 ## Tests
 
 ```bash
-.venv/bin/python -m unittest discover -s tests -v   # 22 tests
+.venv/bin/python -m unittest discover -s tests -v   # 30 tests
 ```
 
 Covers tenant isolation, immediate config change, field remapping changing
 results, grounded answer + refusal, price filtering, write allowed/denied +
 audit, API-key auth, SQL/REST connectors, the HTTP API end to end, and the
 WhatsApp channel: webhook verification, signature check, grounded reply
-payload, dedupe, unknown number, escalation stop/resume, template shape.
+payload, dedupe, unknown number, escalation stop/resume, template shape;
+and the admin layer: tasks CRUD + runtime inclusion, contracts,
+subscription/invoice generation + mark-paid, suspended-company and
+inactive-subscription reply blocking, admin-vs-tenant auth separation, MRR.
 
 ## Docs
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — components, tenancy, runtime
 - [docs/CONNECTORS.md](docs/CONNECTORS.md) — mapping spec, adding connectors, security
 - [docs/WHATSAPP.md](docs/WHATSAPP.md) — Meta setup, webhook, 24h window, templates, handoff
+- [docs/ADMIN.md](docs/ADMIN.md) — developer dashboard, tasks, contracts, subscriptions/invoices
 - [docs/CI.md](docs/CI.md) — CI workflow (add manually; see note there)
 
 ## Roadmap
 
 Telegram/Messenger/web-widget channels (same adapter pattern as WhatsApp),
-admin web UI, Postgres platform DB, scheduled marketing/SEO employees,
-per-employee eval sets, human handoff inbox, usage metering per tenant.
+payment-gateway adapter on subscription records, Postgres platform DB,
+scheduled marketing/SEO employees, per-employee eval sets, human handoff
+inbox, usage metering per tenant.
 
 ## Honest limitations
 
 MVP: keyword search (not embeddings) over connector records, SQLite platform
 DB, single-process, booking intent detection is keyword-based, `/tenants`
-bootstrap is unauthenticated, and the SQL connector's Postgres path needs
-`psycopg` installed. The architecture (config-driven employees + movable
+bootstrap is unauthenticated, subscriptions are record-keeping without a
+payment gateway, and the SQL connector's Postgres path needs `psycopg`
+installed. The architecture (config-driven employees + movable
 connectors + isolation + audit) is the point; each limitation has a clear
 upgrade path in the docs.
