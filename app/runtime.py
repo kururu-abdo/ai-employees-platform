@@ -10,7 +10,7 @@ import os
 import re
 import urllib.request
 
-from .connectors import build_connector
+from .connectors import ConnectorError, build_connector
 
 STOP = set("the a an in of for to and or is are i want need show me please "
            "في من إلى على عن ما هي هو أنا عايز أريد ابحث عن عندكم فيه".split())
@@ -79,18 +79,21 @@ def _llm_rewrite(employee, question, grounded, instructions=None):
              "If records don't answer, say so and offer human escalation."},
             {"role": "user", "content": f"Question: {question}\nRecords:\n{grounded}"},
         ], "temperature": 0.2}).encode()
+    if not base.startswith("https://") and os.environ.get("LLM_ALLOW_HTTP") != "1":
+        return None
     req = urllib.request.Request(base.rstrip("/") + "/chat/completions", data=body,
                                  headers={"Content-Type": "application/json",
                                           "Authorization": f"Bearer {key}"})
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            data = json.loads(resp.read().decode())
+        timeout = max(1, min(float(os.environ.get("LLM_TIMEOUT", "15")), 60))
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read(1024 * 1024).decode())
         return data["choices"][0]["message"]["content"]
     except Exception:
         return None  # deterministic fallback always available
 
 
-def chat(store, tenant_id, employee, question, contact=""):
+def chat(store, tenant_id, employee, question, contact="", idempotency_key=None):
     """Returns dict(answer, citations, escalated, lead). Raises PermissionError
     only via result flag for denied writes — chat itself never crashes on it."""
     arabic = _is_arabic(question)
@@ -115,9 +118,17 @@ def chat(store, tenant_id, employee, question, contact=""):
 
     connector_row = store.get_connector(tenant_id, employee.get("connector_id"))
     records = []
+    connector_down = False
     if connector_row and "search_records" in employee["allowed_tools"]:
-        records = build_connector(connector_row).search(
-            _terms(question), _filters(question))
+        try:
+            records = build_connector(connector_row).search(
+                _terms(question), _filters(question))
+        except Exception:
+            # Graceful degradation: escalate, never 500 / never invent data.
+            connector_down = True
+            store.audit(tenant_id, f"employee:{employee['id']}",
+                        "connector.unavailable",
+                        {"connector_id": connector_row["id"]})
 
     wants_booking = any(w in question.lower() for w in BOOKING)
     lead, write_denied = None, False
@@ -125,7 +136,8 @@ def chat(store, tenant_id, employee, question, contact=""):
         if "create_lead" in employee["allowed_tools"] and employee["allow_writes"]:
             lead = store.create_lead(
                 tenant_id, employee["id"],
-                records[0].get("id") if records else None, contact, question)
+                records[0].get("id") if records else None, contact, question,
+                idempotency_key=idempotency_key)
             store.audit(tenant_id, f"employee:{employee['id']}", "lead.created",
                         {"lead_id": lead["id"], "record_id": lead["record_id"]})
         else:
@@ -160,4 +172,5 @@ def chat(store, tenant_id, employee, question, contact=""):
     store.log_message(tenant_id, employee["id"], question, answer, citations)
     return {"answer": answer, "citations": citations,
             "escalated": escalated, "lead": lead,
-            "active_tasks": active_tasks}
+            "active_tasks": active_tasks,
+            "connector_unavailable": connector_down}
