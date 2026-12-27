@@ -1,0 +1,98 @@
+# Scale-out topology: nginx LB -> 3 stateless app replicas -> PgBouncer ->
+# Postgres primary (+ streaming replica for reads), Redis for shared state.
+# Usage: cp .env.example .env (fill secrets), then
+#   docker compose -f docker-compose.scale.yml up --build
+# Honest notes (docs/SCALING.md): the bitnami image bootstraps streaming
+# replication from env; there is NO automatic failover here — promoting the
+# replica is a manual/runbook operation. For production prefer managed
+# Postgres (RDS/Cloud SQL/Neon) with built-in HA + read replicas, and point
+# DATABASE_URL / DATABASE_REPLICA_URLS at it instead of these services.
+x-app: &app
+  build:
+    context: .
+    args: {INSTALL_SCALE_DEPS: "1"}
+  environment:
+    DATABASE_URL: postgresql://platform:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@pgbouncer:6432/platform
+    DATABASE_REPLICA_URLS: postgresql://platform:${POSTGRES_PASSWORD}@postgres-replica:5432/platform
+    REDIS_URL: redis://redis:6379/0
+    ADMIN_API_KEY: ${ADMIN_API_KEY:?set ADMIN_API_KEY}
+    WHATSAPP_APP_SECRET: ${WHATSAPP_APP_SECRET:-}
+    WHATSAPP_ACCESS_TOKEN: ${WHATSAPP_ACCESS_TOKEN:-}
+    LLM_API_KEY: ${LLM_API_KEY:-}
+    TRUSTED_PROXIES: 172.16.0.0/12
+    DB_POOL_MAX: "10"
+  depends_on:
+    pgbouncer: {condition: service_started}
+    redis: {condition: service_started}
+  restart: unless-stopped
+
+services:
+  lb:
+    image: nginx:1.27-alpine
+    ports: ["8080:80"]
+    volumes: ["./deploy/nginx.conf:/etc/nginx/nginx.conf:ro"]
+    depends_on: [app1, app2, app3]
+    restart: unless-stopped
+
+  app1: *app
+  app2: *app
+  app3: *app
+
+  pgbouncer:
+    image: edoburu/pgbouncer:latest
+    environment:
+      DATABASE_URL: postgres://platform:${POSTGRES_PASSWORD}@postgres-primary:5432/platform
+      POOL_MODE: transaction
+      MAX_CLIENT_CONN: "200"
+      DEFAULT_POOL_SIZE: "20"
+      AUTH_TYPE: scram-sha-256
+    depends_on: [postgres-primary]
+    restart: unless-stopped
+
+  postgres-primary:
+    image: bitnamilegacy/postgresql:16
+    environment:
+      POSTGRESQL_USERNAME: platform
+      POSTGRESQL_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRESQL_DATABASE: platform
+      POSTGRESQL_REPLICATION_MODE: master
+      POSTGRESQL_REPLICATION_USER: replicator
+      POSTGRESQL_REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:?set REPLICATION_PASSWORD}
+    volumes: ["pg-primary-data:/bitnami/postgresql"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U platform -d platform"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  postgres-replica:
+    image: bitnamilegacy/postgresql:16
+    environment:
+      POSTGRESQL_USERNAME: platform
+      POSTGRESQL_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRESQL_MASTER_HOST: postgres-primary
+      POSTGRESQL_MASTER_PORT_NUMBER: "5432"
+      POSTGRESQL_REPLICATION_MODE: slave
+      POSTGRESQL_REPLICATION_USER: replicator
+      POSTGRESQL_REPLICATION_PASSWORD: ${REPLICATION_PASSWORD}
+    volumes: ["pg-replica-data:/bitnami/postgresql"]
+    depends_on:
+      postgres-primary: {condition: service_healthy}
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes: ["redis-data:/data"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+volumes:
+  pg-primary-data: {}
+  pg-replica-data: {}
+  redis-data: {}
