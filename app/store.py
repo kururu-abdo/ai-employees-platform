@@ -10,10 +10,13 @@ import datetime
 import hashlib
 import json
 import secrets
-import sqlite3
 import threading
 import time
+import os
 import uuid
+
+from .database import RoutedConnection, ShardRouter, connection_from_env
+from .shared import InMemorySharedStore, get_shared_store
 
 ROLES = {"customer_service", "marketing", "sales", "seo", "social"}
 TOOLS = {"search_records", "create_lead"}
@@ -65,7 +68,8 @@ CREATE TABLE IF NOT EXISTS conversations (
   last_message_at REAL NOT NULL, created_at REAL NOT NULL,
   UNIQUE(channel_id, customer_id));
 CREATE TABLE IF NOT EXISTS conversation_messages (
-  id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, direction TEXT NOT NULL,
+  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL DEFAULT '',
+  conversation_id TEXT NOT NULL, direction TEXT NOT NULL,
   body TEXT NOT NULL, external_id TEXT, created_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS processed_messages (
   external_id TEXT PRIMARY KEY, tenant_id TEXT, channel_id TEXT,
@@ -112,10 +116,12 @@ CREATE INDEX IF NOT EXISTS idx_subscriptions_tenant ON subscriptions(tenant_id, 
 CREATE INDEX IF NOT EXISTS idx_invoices_tenant ON invoices(tenant_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_invoices_sub_period ON invoices(subscription_id, period_start);
 CREATE INDEX IF NOT EXISTS idx_tenants_api_key_hash ON tenants(api_key_hash);
+CREATE INDEX IF NOT EXISTS idx_processed_tenant ON processed_messages(tenant_id, created_at);
 """
 
 # Columns added after first release; applied to existing DBs on open.
 LEAD_COLUMNS = {"idempotency_key": "TEXT"}
+CONVERSATION_MESSAGE_COLUMNS = {"tenant_id": "TEXT NOT NULL DEFAULT ''"}
 TENANT_COLUMNS = {"sector": "TEXT NOT NULL DEFAULT ''",
                   "contact": "TEXT NOT NULL DEFAULT ''",
                   "status": "TEXT NOT NULL DEFAULT 'active'"}
@@ -185,29 +191,38 @@ def _validate_employee_data(data):
 
 
 class Store:
-    def __init__(self, path="platform.db"):
-        # One connection shared across FastAPI threadpool threads: every
-        # public operation runs under an RLock (re-entrant for nested calls
-        # like create_employee -> create_task -> audit).
+    def __init__(self, path=None, connection=None, shared=None):
+        """path: legacy SQLite file. connection: RoutedConnection (Postgres
+        primary/replicas). With neither, env decides: DATABASE_URL /
+        DATABASE_REPLICA_URLS, else PLATFORM_DB, else platform.db SQLite."""
         self._lock = threading.RLock()
-        self._tx_depth = 0
+        self._cache_lock = threading.Lock()
+        self._tx_local = threading.local()
         self._cache = {}
-        self._cache_ttl = 5.0
-        self.conn = sqlite3.connect(path, check_same_thread=False, timeout=10)
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA journal_mode=WAL")
-        self.conn.execute("PRAGMA busy_timeout=5000")
-        self.conn.execute("PRAGMA foreign_keys=ON")
-        self.conn.execute("PRAGMA synchronous=NORMAL")
-        self.conn.executescript(SCHEMA)
-        existing = {r[1] for r in self.conn.execute("PRAGMA table_info(tenants)")}
-        for col, decl in TENANT_COLUMNS.items():
-            if col not in existing:
-                self.conn.execute(f"ALTER TABLE tenants ADD COLUMN {col} {decl}")
-        lead_cols = {r[1] for r in self.conn.execute("PRAGMA table_info(leads)")}
-        for col, decl in LEAD_COLUMNS.items():
-            if col not in lead_cols:
-                self.conn.execute(f"ALTER TABLE leads ADD COLUMN {col} {decl}")
+        self._cache_ttl = float(os.environ.get("CONFIG_CACHE_TTL", "5"))
+        # Redis = fleet-wide; memory = per-store (never leak dedupe/cache
+        # across independent databases in one process).
+        self.shared = shared if shared is not None else (
+            get_shared_store() if os.environ.get("REDIS_URL")
+            else InMemorySharedStore())
+        self.shards = ShardRouter.from_env()
+        if connection is not None:
+            self.conn = connection
+        elif path is not None:
+            self.conn = RoutedConnection(path)
+        else:
+            self.conn = connection_from_env()
+        self.dialect = self.conn.dialect
+        if self.dialect == "sqlite":
+            self.conn.executescript(SCHEMA)
+            self._migrate_sqlite_columns()
+        else:
+            from .database import postgres_schema
+            self.conn.executescript(postgres_schema(SCHEMA))
+            self._migrate_postgres_columns()
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_conv_messages_tenant "
+            "ON conversation_messages(tenant_id, conversation_id, created_at)")
         self.conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_leads_idempotency "
             "ON leads(tenant_id, idempotency_key) "
@@ -217,7 +232,7 @@ class Store:
         # RLock: nested public calls (create -> audit) re-enter safely.
         import functools
         for _name in dir(type(self)):
-            if _name.startswith("_"):
+            if _name.startswith("_") or self.dialect != "sqlite":
                 continue
             _fn = getattr(self, _name)
             if callable(_fn):
@@ -242,17 +257,58 @@ class Store:
                 return _in_tx
             setattr(self, _name, _tx_wrap(_fn))
 
+    # -- schema migration helpers ----------------------------------------
+    def _migrate_sqlite_columns(self):
+        for table, columns in (("tenants", TENANT_COLUMNS),
+                               ("leads", LEAD_COLUMNS),
+                               ("conversation_messages",
+                                CONVERSATION_MESSAGE_COLUMNS)):
+            existing = {r[1] for r in
+                        self.conn.execute(f"PRAGMA table_info({table})")}
+            for col, decl in columns.items():
+                if col not in existing:
+                    self.conn.execute(
+                        f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+
+    def _migrate_postgres_columns(self):
+        for table, columns in (("tenants", TENANT_COLUMNS),
+                               ("leads", LEAD_COLUMNS),
+                               ("conversation_messages",
+                                CONVERSATION_MESSAGE_COLUMNS)):
+            for col, decl in columns.items():
+                self.conn.execute(
+                    f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS "
+                    f"{col} {decl}")
+
+    def shard_for_tenant(self, tenant_id):
+        """Shard index for a tenant (0 until SHARD_COUNT > 1; see SCALING)."""
+        return self.shards.shard_for(tenant_id)
+
+    def close(self):
+        self.conn.close()
+
     # -- concurrency / transactions / cache -------------------------------
+    @property
+    def _tx_depth(self):
+        return getattr(self._tx_local, "depth", 0)
+
+    @_tx_depth.setter
+    def _tx_depth(self, value):
+        self._tx_local.depth = value
+
     def _commit(self):
         if self._tx_depth == 0:
             self.conn.commit()
 
     def transaction(self):
-        """Context manager: multi-write operations commit once or roll back."""
+        """Context manager: multi-write operations commit once or roll back.
+        SQLite serializes on the store lock; Postgres pins one pooled
+        primary connection to this thread for the whole transaction."""
         store = self
         class _Tx:
             def __enter__(self):
-                store._lock.acquire()
+                if store.dialect == "sqlite":
+                    store._lock.acquire()
                 if store._tx_depth == 0:
                     store.conn.execute("BEGIN IMMEDIATE")
                 store._tx_depth += 1
@@ -266,30 +322,53 @@ class Store:
                         else:
                             store.conn.commit()
                 finally:
-                    store._lock.release()
+                    if store.dialect == "sqlite":
+                        store._lock.release()
                 return False
         return _Tx()
 
+    # Config cache: shared (Redis) when configured so every replica sees
+    # edits immediately; local dict otherwise. TTL bounds staleness anyway.
+    def _cache_key(self, key):
+        return "config:" + ":".join(str(part) for part in key)
+
     def _cache_get(self, key):
-        hit = self._cache.get(key)
-        if hit and time.monotonic() - hit[0] < self._cache_ttl:
-            return copy.deepcopy(hit[1])
+        try:
+            hit = self.shared.get_json(self._cache_key(key))
+            if hit is not None:
+                return hit
+        except Exception:
+            pass  # shared store down: fall back to local + DB
+        with self._cache_lock:
+            hit = self._cache.get(key)
+            if hit and time.monotonic() - hit[0] < self._cache_ttl:
+                return copy.deepcopy(hit[1])
         return None
 
     def _cache_put(self, key, value):
         if value is not None:
-            self._cache[key] = (time.monotonic(), copy.deepcopy(value))
+            with self._cache_lock:
+                self._cache[key] = (time.monotonic(), copy.deepcopy(value))
+            try:
+                self.shared.set_json(self._cache_key(key), value,
+                                     ttl=self._cache_ttl)
+            except Exception:
+                pass
         return value
 
     def _cache_drop(self, *prefixes):
-        for key in list(self._cache):
-            if any(key[:len(p)] == p for p in prefixes):
-                del self._cache[key]
+        with self._cache_lock:
+            for key in list(self._cache):
+                if any(key[:len(p)] == p for p in prefixes):
+                    del self._cache[key]
+        for prefix in prefixes:
+            try:
+                self.shared.delete_prefix(self._cache_key(prefix))
+            except Exception:
+                pass
 
     def ping(self):
-        with self._lock:
-            self.conn.execute("SELECT 1").fetchone()
-        return True
+        return self.conn.ping()
 
     # -- tenants / companies / auth --------------------------------------
     def create_tenant(self, name, sector="", contact="", status="active"):
@@ -663,7 +742,14 @@ class Store:
 
     # -- conversations / dedupe ------------------------------------------
     def claim_message(self, external_id, tenant_id=None, channel_id=None):
-        """True first time a webhook message id is seen, False on redelivery."""
+        """True first time a webhook message id is seen, False on redelivery.
+        Shared-store claim first (fleet-wide under load balancing); the DB
+        row remains the durable record and the fallback if Redis is down."""
+        try:
+            if not self.shared.claim(f"dedupe:{external_id}"):
+                return False
+        except Exception:
+            pass
         cur = self.conn.execute(
             "INSERT OR IGNORE INTO processed_messages VALUES (?,?,?,?)",
             (external_id, tenant_id, channel_id, time.time()))
@@ -721,10 +807,12 @@ class Store:
         return self.get_conversation(tenant_id, cid)
 
     def log_conversation_message(self, conversation_id, direction, body,
-                                 external_id=None):
+                                 external_id=None, tenant_id=""):
         self.conn.execute(
-            "INSERT INTO conversation_messages VALUES (?,?,?,?,?,?)",
-            (_id(), conversation_id, direction, body, external_id, time.time()))
+            "INSERT INTO conversation_messages (id,tenant_id,conversation_id,"
+            "direction,body,external_id,created_at) VALUES (?,?,?,?,?,?,?)",
+            (_id(), tenant_id, conversation_id, direction, body,
+             external_id, time.time()))
         self._commit()
 
     def conversation_history(self, conversation_id, limit=20):
@@ -1056,7 +1144,14 @@ class Store:
         return None
 
     def admin_overview(self):
-        q = lambda sql: self.conn.execute(sql).fetchone()[0]
+        def q(sql):
+            row = self.conn.execute(sql.replace("COUNT(*)", "COUNT(*) AS n")
+                                    .replace("COALESCE(SUM(monthly_price),0)",
+                                             "COALESCE(SUM(monthly_price),0) AS n")
+                                    .replace("COALESCE(SUM(amount),0)",
+                                             "COALESCE(SUM(amount),0) AS n")
+                                    ).fetchone()
+            return row["n"] if isinstance(row, dict) else row[0]
         return {
             "companies": q("SELECT COUNT(*) FROM tenants"),
             "active_employees": q(
