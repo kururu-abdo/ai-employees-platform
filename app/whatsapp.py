@@ -139,7 +139,8 @@ def process_webhook(store, payload, sender):
         text = (message.get("text") or {}).get("body", "")
         conv = store.get_or_create_conversation(
             tenant_id, employee["id"], channel["id"], wa_id)
-        store.log_conversation_message(conv["id"], "in", text, msg_id)
+        store.log_conversation_message(conv["id"], "in", text, msg_id,
+                                       tenant_id=tenant_id)
 
         if conv["needs_human"]:
             store.audit(tenant_id, "whatsapp", "message.held_for_human",
@@ -169,7 +170,8 @@ def process_webhook(store, payload, sender):
             store.audit(tenant_id, "whatsapp", "message.send_failed",
                         {"conversation_id": conv["id"],
                          "error": type(e).__name__})
-        store.log_conversation_message(conv["id"], "out", result["answer"])
+        store.log_conversation_message(conv["id"], "out", result["answer"],
+                                       tenant_id=tenant_id)
         results.append({"message_id": msg_id, "status": status,
                         "conversation_id": conv["id"],
                         "escalated": result["escalated"],
