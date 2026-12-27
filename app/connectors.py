@@ -167,9 +167,32 @@ _cache = {}
 _cache_lock = threading.Lock()
 
 
+_cache_version_seen = 0
+
+
 def clear_connector_cache():
+    """Clear locally and bump the shared version so other replicas drop
+    their connector caches on next fetch (fleet-wide invalidation)."""
     with _cache_lock:
         _cache.clear()
+    try:
+        from .shared import get_shared_store
+        get_shared_store().bump_version("connector-cache-version")
+    except Exception:
+        pass
+
+
+def _sync_cache_version():
+    global _cache_version_seen
+    try:
+        from .shared import get_shared_store
+        version = get_shared_store().version("connector-cache-version")
+    except Exception:
+        return
+    if version > _cache_version_seen:
+        with _cache_lock:
+            _cache.clear()
+    _cache_version_seen = version  # reset (restart) just resyncs
 
 
 def _cache_ttl():
@@ -231,6 +254,7 @@ class BaseConnector:
         ttl = _cache_ttl()
         if ttl <= 0:
             return self.fetch_all()
+        _sync_cache_version()
         key = (self.type_name, json.dumps(self.config, sort_keys=True),
                json.dumps(self.mapping, sort_keys=True))
         now = time.monotonic()

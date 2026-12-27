@@ -1,7 +1,9 @@
 FROM python:3.12-slim
 WORKDIR /app
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+COPY requirements.txt requirements-scale.txt ./
+ARG INSTALL_SCALE_DEPS=0
+RUN pip install --no-cache-dir -r requirements.txt \
+ && if [ "$INSTALL_SCALE_DEPS" = 1 ]; then pip install --no-cache-dir -r requirements-scale.txt; fi
 COPY app ./app
 COPY data ./data
 ENV PLATFORM_DB=/data/platform.db

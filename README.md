@@ -81,6 +81,24 @@ curl localhost:8000/audit -H "X-API-Key: $KEY"
 Docker: `docker compose up --build` (seeds demo data on first start via
 `SEED_DEMO=1`, see compose file; check logs for the API key).
 
+## Scaling: distributed DB + load balancing
+
+SQLite is the default; production scale-out is env-only: nginx load
+balancer → stateless app replicas → PgBouncer → Postgres primary with
+read replicas (writes to primary, reads round-robin with read-your-writes
+stickiness and primary fallback), Redis for fleet-wide rate limits, config
+cache and webhook dedupe, tenant RLS migration, consistent-hash shard
+router (readiness, `SHARD_COUNT=1` default), and a dry-run-first
+SQLite→Postgres migration script.
+
+```bash
+docker compose -f docker-compose.scale.yml up --build   # LB on :8080
+```
+
+Architecture, capacity guidance and honest failure modes (no automatic
+primary failover in compose — managed Postgres recommended):
+[docs/SCALING.md](docs/SCALING.md).
+
 ## Channels
 
 - **Web/API chat** — `POST /employees/{id}/chat`.
@@ -129,7 +147,7 @@ Secrets are referenced by environment-variable **name** (`dsn_env`,
 ## Tests
 
 ```bash
-.venv/bin/python -m unittest discover -s tests -v   # 45 tests
+.venv/bin/python -m unittest discover -s tests -v   # 62 tests
 ```
 
 Covers tenant isolation, immediate config change, field remapping changing
@@ -139,7 +157,10 @@ WhatsApp channel: webhook verification, signature check, grounded reply
 payload, dedupe, unknown number, escalation stop/resume, template shape;
 and the admin layer: tasks CRUD + runtime inclusion, contracts,
 subscription/invoice generation + mark-paid, suspended-company and
-inactive-subscription reply blocking, admin-vs-tenant auth separation, MRR.
+inactive-subscription reply blocking, admin-vs-tenant auth separation, MRR;
+and scaling: replica routing/fallback, read-your-writes, pool bounds,
+shard distribution/stability, shared rate-limit/dedupe/cache across
+instances, and the SQLite→Postgres migration tool.
 
 ## Security, reliability & speed
 
@@ -166,22 +187,25 @@ Local smoke: ~2,700–3,000 grounded chat req/s, single-chat p50 ≈ 0.18 ms
 - [docs/SECURITY.md](docs/SECURITY.md) — threat model, controls, remaining production work
 - [docs/RELIABILITY.md](docs/RELIABILITY.md) — SLOs, failure modes, backup/restore
 - [docs/PERFORMANCE.md](docs/PERFORMANCE.md) — measured local latency/throughput, scaling path
+- [docs/SCALING.md](docs/SCALING.md) — distributed DB, load balancing, RLS, sharding path, failure modes
 - [docs/CI.md](docs/CI.md) — CI workflow (add manually; see note there)
 
 ## Roadmap
 
 Telegram/Messenger/web-widget channels (same adapter pattern as WhatsApp),
-payment-gateway adapter on subscription records, Postgres platform DB,
+payment-gateway adapter on subscription records,
 scheduled marketing/SEO employees, per-employee eval sets, human handoff
 inbox, usage metering per tenant.
 
 ## Honest limitations
 
-MVP: keyword search (not embeddings) over connector records, SQLite platform
-DB, single-process (in-memory rate limit/cache), booking intent detection is
-keyword-based, subscriptions are record-keeping without a payment gateway,
-and the SQL connector's Postgres path needs `psycopg` installed. Production
-still needs TLS termination, a secrets manager, Postgres with RLS, and an
-external penetration test — see docs/SECURITY.md. The architecture (config-driven employees + movable
+MVP: keyword search (not embeddings) over connector records, booking intent
+detection is keyword-based, and subscriptions are record-keeping without a
+payment gateway. Scale-out (Postgres primary/replicas, Redis shared state,
+load-balanced replicas) is implemented and unit-tested but not yet
+load-tested against a live Postgres/Redis topology; compose has no
+automatic primary failover. Production still needs TLS termination, a
+secrets manager, managed-Postgres HA, and an external penetration test —
+see docs/SCALING.md and docs/SECURITY.md. The architecture (config-driven employees + movable
 connectors + isolation + audit) is the point; each limitation has a clear
 upgrade path in the docs.

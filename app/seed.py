@@ -10,7 +10,7 @@ MAPPING = {"entity": "property", "fields": {
 
 
 def seed(db_path=None, csv_path="data/listings.csv"):
-    store = Store(db_path or os.environ.get("PLATFORM_DB", "platform.db"))
+    store = Store(db_path) if db_path else Store()  # env: DATABASE_URL or SQLite
     tenant = store.create_tenant("مكتب الأفق العقاري (demo)")
     connector = store.create_connector(tenant["id"], {
         "name": "قائمة العقارات", "type": "csv",
