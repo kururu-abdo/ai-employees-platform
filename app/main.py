@@ -26,6 +26,7 @@ logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"))
 
 from .connectors import build_connector
 from .runtime import chat as run_chat
+from .shared import InMemorySharedStore, get_shared_store, set_shared_store
 from .store import Store, hash_key
 from .whatsapp import (WhatsAppSender, build_template_payload,
                        process_webhook, verify_signature)
@@ -52,15 +53,25 @@ def validate_startup_config():
         logger.warning("ADMIN_API_KEY is short; use at least 32 random chars")
     if os.environ.get("ALLOW_UNAUTHENTICATED_BOOTSTRAP") == "1":
         logger.warning("unauthenticated /tenants bootstrap is ENABLED (dev only)")
+    _env_int("DB_POOL_MAX", 10, 1, 200)
+    _env_int("SHARD_COUNT", 1, 1, 1024)
+    if os.environ.get("DATABASE_REPLICA_URLS") and \
+            not os.environ.get("DATABASE_URL"):
+        raise RuntimeError(
+            "DATABASE_REPLICA_URLS requires DATABASE_URL (Postgres primary)")
     if not os.environ.get("WHATSAPP_APP_SECRET"):
         logger.warning("WHATSAPP_APP_SECRET not set; webhook signatures "
                        "cannot be verified (set it in production)")
 
 
 validate_startup_config()
-store = Store(os.environ.get("PLATFORM_DB", "platform.db"))
+store = Store()  # DATABASE_URL/replicas from env, else SQLite default
+shared_store = get_shared_store()
+if shared_store.backend == "memory":
+    # A process (re)start resets in-memory state; Redis state persists.
+    shared_store = set_shared_store(InMemorySharedStore())
 _docs = os.environ.get("ENABLE_API_DOCS") == "1"
-app = FastAPI(title="AI Employees Platform", version="0.4.0",
+app = FastAPI(title="AI Employees Platform", version="0.5.0",
               docs_url="/docs" if _docs else None,
               redoc_url=None,
               openapi_url="/openapi.json" if _docs else None)
@@ -75,28 +86,42 @@ if _cors:  # restrictive by default: no CORS unless explicitly configured
 
 
 class _RateLimiter:
-    """In-memory token bucket per (IP, credential fingerprint)."""
+    """Fleet-wide when REDIS_URL is set, in-process otherwise. Redis outage
+    fails open to a local limiter rather than blocking all traffic."""
     def __init__(self):
-        self._buckets = {}
-        self._lock = threading.Lock()
+        from .shared import InMemorySharedStore
+        self._fallback = InMemorySharedStore()
 
     def allow(self, key, per_minute):
-        now = time.monotonic()
-        with self._lock:
-            tokens, updated = self._buckets.get(key, (float(per_minute), now))
-            tokens = min(float(per_minute),
-                         tokens + (now - updated) * per_minute / 60.0)
-            if tokens < 1:
-                self._buckets[key] = (tokens, now)
-                return False
-            self._buckets[key] = (tokens - 1, now)
-            if len(self._buckets) > 10000:  # bound memory
-                self._buckets = {k: v for k, v in self._buckets.items()
-                                 if now - v[1] < 120}
-            return True
+        try:
+            return shared_store.allow(f"http:{key}", per_minute)
+        except Exception:
+            logger.warning("shared rate limiter unavailable; local fallback")
+            return self._fallback.allow(key, per_minute)
 
 
 rate_limiter = _RateLimiter()
+
+
+def client_ip(request):
+    """Real client IP. X-Forwarded-For is honoured ONLY when the direct
+    peer is a configured trusted proxy (TRUSTED_PROXIES, comma list of IPs
+    or CIDRs) — otherwise clients could spoof it to dodge rate limits."""
+    peer = request.client.host if request.client else "-"
+    trusted = [t.strip() for t in
+               os.environ.get("TRUSTED_PROXIES", "").split(",") if t.strip()]
+    if trusted and peer != "-":
+        import ipaddress
+        try:
+            peer_ip = ipaddress.ip_address(peer)
+            if any(peer_ip in ipaddress.ip_network(t, strict=False)
+                   for t in trusted):
+                forwarded = request.headers.get("x-forwarded-for", "")
+                if forwarded:
+                    return forwarded.split(",")[0].strip()
+        except ValueError:
+            pass
+    return peer
 
 
 class HardeningMiddleware(BaseHTTPMiddleware):
@@ -112,7 +137,7 @@ class HardeningMiddleware(BaseHTTPMiddleware):
             cred = (request.headers.get("x-api-key")
                     or request.headers.get("x-admin-key") or "")
             fingerprint = hashlib.sha256(cred.encode()).hexdigest()[:12] if cred else "-"
-            ip = request.client.host if request.client else "-"
+            ip = client_ip(request)
             per_minute = _env_int("RATE_LIMIT_PER_MINUTE", 300, 1, 100000)
             if not rate_limiter.allow(f"{ip}:{fingerprint}", per_minute):
                 return JSONResponse({"detail": "rate limit exceeded",
@@ -340,11 +365,30 @@ def health():
 
 @app.get("/readyz")
 def ready():
+    """Ready only when DB (and Redis, if configured) answer: the load
+    balancer drains replicas that fail this."""
     try:
         store.ping()
     except Exception:
         raise HTTPException(503, "database unavailable")
-    return {"ok": True, "db": True}
+    result = {"ok": True, "db": True, "dialect": store.dialect,
+              "shared": shared_store.backend}
+    if shared_store.backend == "redis":
+        try:
+            result["redis"] = shared_store.ping()
+        except Exception:
+            raise HTTPException(503, "redis unavailable")
+    return result
+
+
+@app.on_event("shutdown")
+def _graceful_shutdown():
+    """Drain: close DB pools after in-flight requests finish (uvicorn
+    stops accepting new connections before running shutdown handlers)."""
+    try:
+        store.close()
+    except Exception:
+        logger.exception("error closing database pools on shutdown")
 
 
 @app.post("/tenants", status_code=201)
