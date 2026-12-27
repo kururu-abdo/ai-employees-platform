@@ -1,5 +1,4 @@
 # Pinned for reproducible builds; review/upgrade deliberately (docs/SECURITY.md).
 fastapi==0.168.5
 uvicorn==0.58.0
-# optional, only for Postgres client connectors:
-# psycopg[binary]==3.2.*
+# Postgres/Redis scale-out deps live in requirements-scale.txt
