@@ -1,0 +1,4 @@
+# Scale-out only (docker-compose.scale.yml / DATABASE_URL / REDIS_URL).
+# Default SQLite deployment does not need these.
+psycopg[binary]==3.2.9
+redis==5.2.1
