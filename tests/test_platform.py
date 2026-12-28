@@ -30,8 +30,18 @@ class PlatformTest(unittest.TestCase):
 
     def test_grounded_answer_with_citation(self):
         r = chat(self.store, self.tid, self.emp(), "عندكم شقة في الرياض؟")
-        self.assertIn("P-101", r["citations"])
+        self.assertEqual(["P-101"], r["citations"])
         self.assertFalse(r["escalated"])
+        self.assertEqual(r["record_source"], self.connector["name"])
+        self.assertEqual(r["knowledge_titles"], [])
+
+    def test_dashboard_sources(self):
+        self.store.add_knowledge(self.tid, self.employee["id"], "FAQ", "Opening times")
+        for page in (self.store.list_employees(self.tid), self.store.list_all_employees()):
+            self.assertEqual(page[0]["knowledge_count"], 1)
+            self.assertEqual(page[0]["source_type"], "csv")
+            self.assertEqual(page[0]["source_name"], self.connector["name"])
+            self.assertNotIn("source_config", page[0])
 
     def test_refusal_without_evidence(self):
         r = chat(self.store, self.tid, self.emp(), "عندكم قصر في المريخ؟")
@@ -137,6 +147,7 @@ class ApiTest(unittest.TestCase):
         except ImportError:
             self.skipTest("fastapi not installed")
         os.environ["ALLOW_UNAUTHENTICATED_BOOTSTRAP"] = "1"  # dev bootstrap in tests
+        os.environ["ADMIN_API_KEY"] = "integration-test"
         os.environ["PLATFORM_DB"] = os.path.join(tempfile.mkdtemp(), "api.db")
         import importlib
         import app.main as main
@@ -146,7 +157,7 @@ class ApiTest(unittest.TestCase):
         t = client.post("/tenants", json={"name": "demo"}).json()
         h = {"X-API-Key": t["api_key"]}
         csv_path = os.path.join(os.path.dirname(__file__), "..", "data", "listings.csv")
-        conn = client.post("/connectors", headers=h, json={
+        conn = client.post("/connectors", headers={**h, "X-Admin-Key": "integration-test"}, json={
             "name": "c", "type": "csv", "config": {"path": csv_path},
             "mapping": MAPPING}).json()
         emp = client.post("/employees", headers=h, json={

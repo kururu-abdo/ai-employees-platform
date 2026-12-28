@@ -17,22 +17,34 @@ MVP, not a certified product — no external penetration test has been run.
 ## Controls in place
 
 ### Authentication & tenancy
-- Every API endpoint requires a per-tenant `X-API-Key` or the developer
-  `X-Admin-Key`, except `/healthz`, `/readyz`, the dashboard HTML shell,
-  and the Meta webhook (verify-token handshake + HMAC signature).
+- Dashboard APIs accept the matching key or one-hour account session via
+  `X-Admin-Key` or `X-API-Key`. Passwords use per-account salts and scrypt
+  (N=32768, r=8, p=3). Only session digests are stored. Account creation
+  for dashboard operators requires the original key. Logout revokes the
+  session and deleting the account invalidates its sessions.
+- `/auth/admin/login` and `/auth/company/login` have separate account realms.
+  Customer authentication uses `/public/login` with a valid employee link.
+  Customer sessions in `X-Session` are scoped to the company and link.
+  Customer order reads also filter by employee and authenticated account ID.
+  Password login and account revocation are local to this installation.
+- Public paths include static pages, health probes, login endpoints and
+  Meta webhooks. A valid employee link allows access to public profile
+  information and, unless login is required, read-only chat. Treat the link
+  as a capability and rotate it if exposed. Filter rules are heuristic.
+  Only allow customer-safe material in connectors and documents.
 - `POST /tenants` requires `X-Admin-Key`. Unauthenticated bootstrap exists
   only behind the explicit dev-only `ALLOW_UNAUTHENTICATED_BOOTSTRAP=1`.
 - API keys are high-entropy (`secrets.token_urlsafe`), stored as SHA-256
   hashes, compared with `hmac.compare_digest`, shown exactly once.
-- Tenant keys never satisfy admin scope and vice versa. Every store query
-  is tenant-scoped; cross-tenant access is covered by tests.
+- Tenant keys never satisfy admin scope and vice versa. Cross-company operations have dedicated developer routes.
+  Tenant isolation is checked by application code and tests.
 - API docs/OpenAPI are disabled unless `ENABLE_API_DOCS=1`.
 
 ### Input handling
 - Pydantic models: unknown fields rejected (`extra="forbid"`), string
   lengths, numeric ranges, enum checks (roles, channels, tools, statuses),
   env-var-name pattern for secret references.
-- Request body cap (`MAX_BODY_BYTES`, default 256 KiB) → 413.
+- Request body cap (`MAX_BODY_BYTES`, default 256 KiB) → 413. The authenticated file preview limit is 10 MiB.
 - 422 responses strip echoed input values; 500 responses are generic with a
   request ID; connector/health errors never echo paths, DSNs or driver text.
 - Security headers on every response (nosniff, frame deny, referrer policy,
@@ -42,6 +54,9 @@ MVP, not a certified product — no external penetration test has been run.
   (`RATE_LIMIT_PER_MINUTE`, default 300) → 429 with `Retry-After`.
 
 ### Connectors (client data)
+- POST and PATCH on connectors and channels require both the tenant key
+  and the developer key. Run provisioning from a trusted operator environment.
+  Review any pre-existing secret references and destinations before deployment.
 - Secrets are referenced by environment-variable **name** only. Config
   validation rejects secret-looking keys that are not `*_env` references,
   and audit-log details are sanitized for secret-looking fields.
@@ -62,10 +77,8 @@ MVP, not a certified product — no external penetration test has been run.
 
 ### WhatsApp webhook
 - GET handshake requires a per-channel verify token; POST verifies
-  `X-Hub-Signature-256` HMAC when `WHATSAPP_APP_SECRET` is set, and
-  `WHATSAPP_REQUIRE_SIGNATURE=1` makes the secret mandatory (recommended
-  in production; startup logs a warning when it is missing).
-- Message-id dedupe makes redelivery/replay produce exactly one reply;
+  `X-Hub-Signature-256` HMAC. Missing `WHATSAPP_APP_SECRET` disables POST (503).
+- Message-id dedupe suppresses repeated processing. Failure after claim can lose a reply,
   lead creation is idempotent per message.
 - Unknown/inactive numbers and non-text events are ignored with 200.
 
@@ -89,9 +102,9 @@ are audit-logged with actor + tenant, secret-sanitized.
 4. **SSRF residual risk**: DNS is validated then the request re-resolves
    (rebinding TOCTOU). For hostile-tenant scenarios, egress through a
    proxy that pins validated IPs / allowlists client hosts.
-5. **Rate limiting is in-memory** (per process); use the proxy/Redis for
-   multi-instance limits. Same for the connector/employee caches.
-6. **Admin dashboard auth** is a shared key in `sessionStorage`; production
+5. **Rate limiting** uses Redis when configured and falls back to process
+   memory. Test failure and recovery before scaling out.
+6. **Admin dashboard auth** supports named operator sessions and a privileged bootstrap key; production
    should use SSO/OIDC with per-operator accounts and MFA.
 7. **Penetration test** + dependency vulnerability scanning in CI, log
    shipping/alerting, and a data-retention/deletion policy per tenant.

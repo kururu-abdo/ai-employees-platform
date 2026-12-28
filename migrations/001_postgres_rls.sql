@@ -1,9 +1,8 @@
 -- Row-Level Security for the platform DB (Postgres only).
 -- Defence in depth: the Store already scopes every query by tenant_id;
 -- RLS makes a missing WHERE clause return nothing instead of leaking.
--- The app sets app.tenant_id per transaction (app.database.set_tenant_context).
--- Admin/cross-tenant queries must run as a BYPASSRLS role (or set
--- app.tenant_id to '' and use the admin policies below deliberately).
+-- DRAFT. The app does not yet set app.tenant_id per transaction.
+-- Isolate privileged operations before activation. No admin policy is defined here.
 -- Apply as the table owner AFTER the app has created the schema:
 --   psql "$DATABASE_URL" -f migrations/001_postgres_rls.sql
 
@@ -22,7 +21,7 @@ BEGIN
   FOREACH t IN ARRAY ARRAY[
     'employees','connectors','audit_log','leads','messages','channels',
     'conversations','conversation_messages','processed_messages',
-    'employee_tasks','contracts','subscriptions','invoices']
+    'employee_tasks','employee_knowledge','web_links','web_policies','customer_requests','contracts','subscriptions','invoices']
   LOOP
     EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
     EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', t);

@@ -20,10 +20,10 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 # FK-safe copy order (parents before children).
-TABLES = ["tenants", "employees", "connectors", "channels", "employee_tasks",
+TABLES = ["tenants", "employees", "connectors", "channels", "employee_tasks", "employee_knowledge", "web_links",
           "contracts", "subscriptions", "invoices", "conversations",
           "conversation_messages", "processed_messages", "leads",
-          "messages", "audit_log"]
+          "messages", "audit_log", "login_accounts", "web_policies", "customer_requests"]
 
 
 def _connect(url):

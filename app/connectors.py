@@ -272,13 +272,26 @@ class BaseConnector:
         filters = filters or {}
         limit = max(1, min(int(limit), 50))
         records = [_canonical(r, self.mapping) for r in self._fetch_cached()]
+        # Infer locations from this connector only. A generic term such as
+        # "apartment" must not pull in listings from unrelated cities.
+        if not filters.get("city"):
+            phrase = " " + " ".join(terms) + " "
+            cities = {str(r["city"]).strip().lower() for r in records if r.get("city")}
+            selected = {city for city in cities if city and f" {city} " in phrase}
+            if selected:
+                records = [r for r in records
+                           if str(r.get("city", "")).strip().lower() in selected]
+                # Prefer matches for the remaining search terms within the city.
+                other = [t for t in terms if t not in selected]
+                if other and any(_matches(r, other, filters) for r in records):
+                    terms = other
         hits = [r for r in records if _matches(r, terms, filters)]
         hits.sort(key=lambda r: _score(r, terms), reverse=True)
         return hits[:limit]
 
     def health(self):
         try:
-            return {"ok": True, "records": len(self._fetch_cached())}
+            return {"ok": True, "records": len(self.fetch_all())}
         except Exception:
             # Never echo paths/DSNs/driver messages to API callers.
             return {"ok": False, "error": "connector unavailable"}

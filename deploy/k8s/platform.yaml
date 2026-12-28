@@ -1,0 +1,120 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: employees
+spec:
+  selector:
+    matchLabels: {app: employees}
+  minReadySeconds: 10
+  progressDeadlineSeconds: 360
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
+  template:
+    metadata:
+      labels: {app: employees}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 90
+      imagePullSecrets:
+        - name: registry-pull
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile: {type: RuntimeDefault}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {app: employees}
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {app: employees}
+      containers:
+        - name: api
+          image: IMAGE_DIGEST
+          ports:
+            - {name: http, containerPort: 8000}
+          envFrom:
+            - secretRef: {name: employees-runtime}
+          env:
+            - {name: APP_ENV, value: production}
+            - {name: DB_AUTO_MIGRATE, value: "0"}
+            - {name: DB_POOL_MAX, value: "8"}
+            - {name: DB_POOL_MIN, value: "1"}
+            - {name: ENABLE_API_DOCS, value: "0"}
+            - {name: ENABLE_HSTS, value: "1"}
+            - {name: SEED_DEMO, value: "0"}
+            - {name: PYTHONDONTWRITEBYTECODE, value: "1"}
+            - {name: DATABASE_REPLICA_URLS, value: ""}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+          resources:
+            requests: {cpu: 500m, memory: 512Mi}
+            limits: {cpu: "2", memory: 2Gi}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+          startupProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 2
+            failureThreshold: 45
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 5
+            timeoutSeconds: 4
+            failureThreshold: 3
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 15
+            timeoutSeconds: 4
+            failureThreshold: 4
+          lifecycle:
+            preStop:
+              exec: {command: ["sleep", "5"]}
+      volumes:
+        - name: tmp
+          emptyDir: {sizeLimit: 256Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: employees
+spec:
+  type: ClusterIP
+  selector: {app: employees}
+  ports:
+    - {port: 80, targetPort: http, name: http}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: employees
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels: {app: employees}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: employees
+spec:
+  scaleTargetRef: {apiVersion: apps/v1, kind: Deployment, name: employees}
+  minReplicas: 3
+  maxReplicas: 12
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 65

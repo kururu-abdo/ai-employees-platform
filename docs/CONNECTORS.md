@@ -1,5 +1,7 @@
 # Connectors & field mapping
 
+Creating or editing a connector requires both `X-Admin-Key` and `X-API-Key`. Keep the admin key out of tenant browsers.
+
 The movable data layer is the core of the platform: a client who already has
 a database keeps it. You configure a connector + mapping; employees query
 canonical concepts; the connector translates.

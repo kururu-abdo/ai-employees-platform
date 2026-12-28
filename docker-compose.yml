@@ -1,9 +1,16 @@
 services:
   api:
     build: .
-    ports: ["8000:8000"]
+    ports: ["127.0.0.1:8000:8000"]
     environment:
-      SEED_DEMO: "1"
-      # LLM_API_KEY: set in your shell/.env to enable LLM rewriting
+      SEED_DEMO: ${SEED_DEMO:-0}
+      APP_ENV: ${APP_ENV:-development}
+      ADMIN_API_KEY: ${ADMIN_API_KEY:-}
+      WHATSAPP_APP_SECRET: ${WHATSAPP_APP_SECRET:-}
+      WHATSAPP_ACCESS_TOKEN: ${WHATSAPP_ACCESS_TOKEN:-}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://api.openai.com/v1}
+      PUBLIC_CHAT_ORIGIN: ${PUBLIC_CHAT_ORIGIN:-}
+      ENABLE_HSTS: ${ENABLE_HSTS:-0}
     volumes: ["platform-data:/data"]
 volumes: {platform-data: {}}

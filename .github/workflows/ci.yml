@@ -1,0 +1,113 @@
+name: Platform verification
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish verified image to GHCR from main
+        required: true
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      db:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: platform_ci
+          POSTGRES_PASSWORD: ci-only
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres -d platform_ci"
+          --health-interval 5s --health-timeout 3s --health-retries 12
+      redis:
+        image: redis:7-alpine
+        ports: ['6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 3s --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: dashboard/package-lock.json
+      - name: Compile dashboard and local assets
+        working-directory: dashboard
+        run: npm ci && npm run build
+      - name: Test application
+        run: |
+          python -m pip install -r requirements.txt -r requirements-test.txt -r requirements-scale.txt
+          python -m pip check
+          python -m unittest discover
+          python scripts/load_smoke.py --requests 200 --workers 10
+      - name: Check deployment configuration
+        env:
+          ADMIN_API_KEY: ci-only-configuration-placeholder
+          POSTGRES_PASSWORD: ci-only
+          REPLICATION_PASSWORD: ci-only
+        run: |
+          docker compose config --quiet
+          docker compose -f docker-compose.scale.yml config --quiet
+          bash -n deploy/rollout.sh
+      - name: Verify shared services and production image
+        env:
+          DATABASE_URL: postgresql://postgres:ci-only@127.0.0.1:5432/platform_ci
+          REDIS_URL: redis://127.0.0.1:6379/0
+          DB_AUTO_MIGRATE: '0'
+          CI_DISPOSABLE_DB: 'yes'
+        run: |
+          set -euo pipefail
+          docker build --build-arg INSTALL_SCALE_DEPS=1 -t "platform:$GITHUB_SHA" .
+          docker run --rm --network host -e DATABASE_URL "platform:$GITHUB_SHA" python -m scripts.init_schema
+          python -m scripts.check_scale
+          export ADMIN_API_KEY="$(openssl rand -hex 32)"
+          cid=$(docker run -d --network host -e APP_ENV=production -e ADMIN_API_KEY -e DATABASE_URL -e REDIS_URL -e DB_AUTO_MIGRATE "platform:$GITHUB_SHA")
+          trap 'docker stop "$cid" >/dev/null' EXIT
+          curl -fsS --retry 10 --retry-connrefused --retry-delay 2 http://127.0.0.1:8000/readyz
+          curl -fsS http://127.0.0.1:8000/dashboard | grep -q '/assets/'
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/admin/overview)" = 401
+      - name: Save tested image for manual release
+        if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+        run: docker save "platform:$GITHUB_SHA" | gzip > /tmp/platform.tar.gz
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+        with:
+          name: verified-image
+          path: /tmp/platform.tar.gz
+          retention-days: 1
+  publish:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+    needs: verify
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      packages: write
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-image
+      - name: Publish exact tested image
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          docker load -i platform.tar.gz
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:$GITHUB_SHA"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker tag "platform:$GITHUB_SHA" "$image"
+          docker push "$image"
+          docker inspect --format '{{index .RepoDigests 0}}' "$image" >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,14 @@
+*
+!requirements*.txt
+!app/
+!app/**
+!data/
+data/**
+!data/listings.csv
+**/__pycache__/
+**/*.pyc
+**/*.db*
+**/.env*
+!scripts/
+scripts/**
+!scripts/init_schema.py

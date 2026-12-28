@@ -1,5 +1,7 @@
 # Scaling — distributed database + load balancing
 
+For deployment steps, capacity budgeting, DNS, rollout checks and rollback, use the [production runbook](DEVOPS.md).
+
 SQLite remains the default (local dev, tests, single-node demo). Production
 scale-out is Postgres + Redis behind a load balancer, switched on purely by
 environment variables — no code change, same Store API.
@@ -32,7 +34,7 @@ replica, Redis). Set `POSTGRES_PASSWORD`, `REPLICATION_PASSWORD`,
   (`REAL` → `DOUBLE PRECISION`). `psycopg` is optional/lazy
   (`requirements-scale.txt`).
 - **Read/write splitting**: writes and transactions always go to the
-  primary; reads go round-robin across `DATABASE_REPLICA_URLS`. A replica
+  primary. Read replicas are opt-in through `DATABASE_REPLICA_URLS`. A replica
   error falls back to the primary for that query. **Read-your-writes**: the
   writing thread sticks to the primary for `READ_YOUR_WRITES_SECONDS`
   (default 5) so replica lag never hides a just-created row from its own
@@ -48,9 +50,10 @@ replica, Redis). Set `POSTGRES_PASSWORD`, `REPLICATION_PASSWORD`,
 - **Tenant isolation**: every tenant table carries `tenant_id` with
   tenant-leading indexes; Store queries are tenant-scoped.
   `migrations/001_postgres_rls.sql` adds Postgres Row-Level Security
-  policies keyed on `app.tenant_id` as defence in depth (apply as owner;
-  read the notes in the file about webhook lookups and admin queries
-  needing a `BYPASSRLS` role or `SECURITY DEFINER` function).
+  policies keyed on `app.tenant_id`. This is a draft. The current Store
+  does not set transaction-local tenant context. Do not apply it to a
+  running installation until role separation and context propagation
+  are implemented and tested.
 - **Sharding readiness**: `ShardRouter` maps `tenant_id` → shard by
   consistent hashing (128 virtual nodes/shard; adding a shard remaps a
   minority of tenants — unit-tested). `SHARD_COUNT` (default 1),
@@ -84,8 +87,7 @@ shutdown closes DB pools after in-flight requests drain.
 python scripts/migrate_sqlite_to_postgres.py --source platform.db --target "$DATABASE_URL"
 # 3. Copy in FK order (idempotent, ON CONFLICT DO NOTHING) + verify counts.
 python scripts/migrate_sqlite_to_postgres.py --source platform.db --target "$DATABASE_URL" --apply
-# 4. Apply RLS, then flip traffic.
-psql "$DATABASE_URL" -f migrations/001_postgres_rls.sql
+# 4. Reconcile tenant counts and verify authorization on staging before cutover.
 ```
 
 ## Capacity guidance

@@ -44,15 +44,14 @@ WHATSAPP_ACCESS_TOKEN=<permanent token>        # name is your choice;
 # WHATSAPP_GRAPH_BASE=https://graph.facebook.com
 ```
 
-If `WHATSAPP_APP_SECRET` is unset, signature verification is skipped —
-acceptable for local dev only. In production always set it: every POST is
+If `WHATSAPP_APP_SECRET` is unset, POST returns 503. Otherwise every POST is
 checked against `X-Hub-Signature-256` (HMAC-SHA256 of the raw body) and
 rejected with 403 on mismatch.
 
-## 3. Create the channel (admin API, tenant API key)
+## 3. Create the channel with both developer and company keys
 
 ```bash
-curl -X POST localhost:8000/channels -H "X-API-Key: $KEY" \
+curl -X POST localhost:8000/channels -H "X-API-Key: $KEY" -H "X-Admin-Key: $ADMIN_API_KEY" \
   -H 'Content-Type: application/json' -d '{
   "name": "رقم المكتب الرئيسي",
   "phone_number_id": "1234567890",

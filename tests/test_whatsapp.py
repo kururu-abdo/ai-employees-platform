@@ -46,6 +46,7 @@ class WhatsAppApiTest(unittest.TestCase):
             self.skipTest("fastapi not installed")
         os.environ["ALLOW_UNAUTHENTICATED_BOOTSTRAP"] = "1"  # dev bootstrap in tests
         os.environ["PLATFORM_DB"] = os.path.join(tempfile.mkdtemp(), "wa.db")
+        os.environ["ADMIN_API_KEY"] = "integration-test"
         os.environ["WHATSAPP_APP_SECRET"] = APP_SECRET
         import importlib
         import app.main as main
@@ -59,7 +60,7 @@ class WhatsAppApiTest(unittest.TestCase):
         self.h = {"X-API-Key": t["api_key"]}
         csv_path = os.path.join(os.path.dirname(__file__), "..",
                                 "data", "listings.csv")
-        conn = self.client.post("/connectors", headers=self.h, json={
+        conn = self.client.post("/connectors", headers={**self.h, "X-Admin-Key": "integration-test"}, json={
             "name": "c", "type": "csv", "config": {"path": csv_path},
             "mapping": MAPPING}).json()
         emp = self.client.post("/employees", headers=self.h, json={
@@ -68,7 +69,7 @@ class WhatsAppApiTest(unittest.TestCase):
             "allowed_tools": ["search_records", "create_lead"],
             "allow_writes": True}).json()
         self.emp = emp
-        ch = self.client.post("/channels", headers=self.h, json={
+        ch = self.client.post("/channels", headers={**self.h, "X-Admin-Key": "integration-test"}, json={
             "name": "رقم المكتب", "phone_number_id": PHONE_ID,
             "waba_id": "WABA1", "verify_token": "verify-me",
             "access_token_env": "WHATSAPP_ACCESS_TOKEN",
@@ -146,7 +147,7 @@ class WhatsAppApiTest(unittest.TestCase):
         self.assertEqual(self.client.get(
             f"/channels/{self.channel['id']}", headers=oh).status_code, 404)
         # cannot claim the same phone_number_id or use our employee
-        r = self.client.post("/channels", headers=oh, json={
+        r = self.client.post("/channels", headers={**oh, "X-Admin-Key": "integration-test"}, json={
             "phone_number_id": PHONE_ID, "verify_token": "x",
             "access_token_env": "T", "employee_id": self.emp["id"]})
         self.assertEqual(r.status_code, 422)

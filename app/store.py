@@ -15,11 +15,12 @@ import time
 import os
 import uuid
 
+from . import accounts
 from .database import RoutedConnection, ShardRouter, connection_from_env
 from .shared import InMemorySharedStore, get_shared_store
 
 ROLES = {"customer_service", "marketing", "sales", "seo", "social"}
-TOOLS = {"search_records", "create_lead"}
+TOOLS = {"search_records", "create_lead", "rag", "voice"}
 COMPANY_STATUSES = {"active", "suspended"}
 CONTRACT_STATUSES = {"draft", "active", "paused", "ended"}
 SUBSCRIPTION_STATUSES = {"active", "past_due", "cancelled"}
@@ -38,6 +39,15 @@ CREATE TABLE IF NOT EXISTS employees (
   allowed_tools TEXT NOT NULL DEFAULT '["search_records"]',
   allow_writes INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1,
   connector_id TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS web_links (
+  employee_id TEXT PRIMARY KEY REFERENCES employees(id) ON DELETE CASCADE,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id), token TEXT NOT NULL UNIQUE);
+CREATE TABLE IF NOT EXISTS employee_knowledge (
+  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id),
+  employee_id TEXT NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
+  title TEXT NOT NULL, body TEXT NOT NULL, created_at REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_knowledge_employee
+  ON employee_knowledge(tenant_id, employee_id, created_at);
 CREATE TABLE IF NOT EXISTS connectors (
   id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id),
   name TEXT NOT NULL, type TEXT NOT NULL, config TEXT NOT NULL DEFAULT '{}',
@@ -111,13 +121,14 @@ CREATE INDEX IF NOT EXISTS idx_messages_tenant_emp ON messages(tenant_id, employ
 CREATE INDEX IF NOT EXISTS idx_channels_tenant ON channels(tenant_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_conversations_tenant ON conversations(tenant_id, last_message_at DESC);
 CREATE INDEX IF NOT EXISTS idx_tasks_tenant_emp ON employee_tasks(tenant_id, employee_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_tasks_employee ON employee_tasks(employee_id, tenant_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_contracts_tenant ON contracts(tenant_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_subscriptions_tenant ON subscriptions(tenant_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_invoices_tenant ON invoices(tenant_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_invoices_sub_period ON invoices(subscription_id, period_start);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_invoice_period ON invoices(subscription_id, period_start);
 CREATE INDEX IF NOT EXISTS idx_tenants_api_key_hash ON tenants(api_key_hash);
 CREATE INDEX IF NOT EXISTS idx_processed_tenant ON processed_messages(tenant_id, created_at);
-"""
+""" + accounts.SCHEMA
 
 # Columns added after first release; applied to existing DBs on open.
 LEAD_COLUMNS = {"idempotency_key": "TEXT"}
@@ -213,21 +224,14 @@ class Store:
         else:
             self.conn = connection_from_env()
         self.dialect = self.conn.dialect
-        if self.dialect == "sqlite":
-            self.conn.executescript(SCHEMA)
-            self._migrate_sqlite_columns()
+        if self.dialect == "postgres" and os.getenv("DB_AUTO_MIGRATE") == "0":
+            # Serving replicas use a separate DML role after a singleton schema job.
+            self.conn.execute(
+                "SELECT a.id, s.expires_at, p.topics, r.status, k.title, l.idempotency_key "
+                "FROM login_accounts a, login_sessions s, web_policies p, customer_requests r, "
+                "employee_knowledge k, leads l WHERE 1=0")
         else:
-            from .database import postgres_schema
-            self.conn.executescript(postgres_schema(SCHEMA))
-            self._migrate_postgres_columns()
-        self.conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_conv_messages_tenant "
-            "ON conversation_messages(tenant_id, conversation_id, created_at)")
-        self.conn.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_leads_idempotency "
-            "ON leads(tenant_id, idempotency_key) "
-            "WHERE idempotency_key IS NOT NULL")
-        self._commit()
+            self._initialize_schema()
         # Serialize whole public operations on the shared connection.
         # RLock: nested public calls (create -> audit) re-enter safely.
         import functools
@@ -256,6 +260,23 @@ class Store:
                         return fn(*a, **kw)
                 return _in_tx
             setattr(self, _name, _tx_wrap(_fn))
+
+    def _initialize_schema(self):
+        if self.dialect == "sqlite":
+            self.conn.executescript(SCHEMA)
+            self._migrate_sqlite_columns()
+        else:
+            from .database import postgres_schema
+            self.conn.executescript(postgres_schema(SCHEMA))
+            self._migrate_postgres_columns()
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_conv_messages_tenant "
+            "ON conversation_messages(tenant_id, conversation_id, created_at)")
+        self.conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_leads_idempotency "
+            "ON leads(tenant_id, idempotency_key) "
+            "WHERE idempotency_key IS NOT NULL")
+        self._commit()
 
     # -- schema migration helpers ----------------------------------------
     def _migrate_sqlite_columns(self):
@@ -454,6 +475,8 @@ class Store:
     def create_employee(self, tenant_id, data):
         _validate_employee_data({"role": data.get("role", "customer_service"),
                                  **data})
+        if data.get("connector_id") and not self.get_connector(tenant_id, data["connector_id"]):
+            raise ValueError("connector_id must belong to this company")
         eid, now = _id(), time.time()
         self.conn.execute(
             "INSERT INTO employees VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -482,10 +505,20 @@ class Store:
         emp = self._employee(row) if row else None
         return self._cache_put(("employee", tenant_id, eid), emp)
 
+    _employee_page = """
+        SELECT e.*, c.name AS source_name, c.type AS source_type,
+               c.config AS source_config,
+               (SELECT COUNT(*) FROM employee_knowledge k
+                WHERE k.tenant_id=e.tenant_id AND k.employee_id=e.id) AS knowledge_count,
+               t.name AS company_name
+        FROM employees e JOIN tenants t ON t.id=e.tenant_id
+        LEFT JOIN connectors c ON c.tenant_id=e.tenant_id AND c.id=e.connector_id
+    """
+
     def list_employees(self, tenant_id, limit=100, offset=0):
         limit, offset = _page(limit, offset)
         rows = self.conn.execute(
-            "SELECT * FROM employees WHERE tenant_id=? ORDER BY created_at "
+            self._employee_page + " WHERE e.tenant_id=? ORDER BY e.created_at, e.id "
             "LIMIT ? OFFSET ?", (tenant_id, limit, offset)).fetchall()
         return self._employees_with_tasks(rows)
 
@@ -493,6 +526,8 @@ class Store:
         emp = self.get_employee(tenant_id, eid)
         if not emp:
             return None
+        if data.get("connector_id") and not self.get_connector(tenant_id, data["connector_id"]):
+            raise ValueError("connector_id must belong to this company")
         _validate_employee_data(data)
         fields = {"name": "name", "role": "role", "instructions": "instructions",
                   "model": "model", "connector_id": "connector_id"}
@@ -526,13 +561,151 @@ class Store:
         return self.get_employee(tenant_id, eid)
 
     def delete_employee(self, tenant_id, eid):
-        cur = self.conn.execute(
-            "DELETE FROM employees WHERE id=? AND tenant_id=?", (eid, tenant_id))
-        self._commit()
+        with self.transaction():
+            for table in ("channels", "contracts"):
+                if self.conn.execute(
+                        f"SELECT 1 FROM {table} WHERE tenant_id=? AND employee_id=? LIMIT 1",
+                        (tenant_id, eid)).fetchone():
+                    raise ValueError("Employee has channels or contracts. Deactivate instead.")
+            self.conn.execute("DELETE FROM employee_tasks WHERE tenant_id=? AND employee_id=?",
+                              (tenant_id, eid))
+            cur = self.conn.execute(
+                "DELETE FROM employees WHERE id=? AND tenant_id=?", (eid, tenant_id))
         if cur.rowcount:
             self.audit(tenant_id, "admin", "employee.deleted", {"employee_id": eid})
             self._cache_drop(("employee", tenant_id, eid))
         return bool(cur.rowcount)
+
+    def web_policy(self, tenant_id, eid, data=None):
+        with self.transaction():
+            if not self.conn.execute("SELECT id FROM employees WHERE id=? AND tenant_id=?",
+                                     (eid, tenant_id)).fetchone():
+                return None
+            if data is not None:
+                self.conn.execute(
+                    "INSERT INTO web_policies VALUES (?,?,?,?) ON CONFLICT(employee_id) "
+                    "DO UPDATE SET login_required=excluded.login_required, topics=excluded.topics "
+                    "WHERE web_policies.tenant_id=excluded.tenant_id",
+                    (eid, tenant_id, int(data["login_required"]), data["topics"]))
+                self.audit(tenant_id, "operator", "web.policy", {"employee_id": eid})
+            row = self.conn.execute(
+                "SELECT login_required,topics FROM web_policies WHERE employee_id=? AND tenant_id=?",
+                (eid, tenant_id)).fetchone()
+            return {"login_required": bool(row["login_required"]) if row else False,
+                    "topics": row["topics"] if row else ""}
+
+    def submit_request(self, emp, customer, text, nonce):
+        tid = emp["tenant_id"]
+        with self.transaction():
+            lead = self.create_lead(tid, emp["id"], None, customer["email"], text,
+                                    "request:" + customer["id"] + ":" + emp["id"] + ":" + nonce)
+            self.conn.execute(
+                "INSERT INTO customer_requests VALUES (?,?,?,?) ON CONFLICT(lead_id) DO NOTHING",
+                (lead["id"], tid, customer["id"], "received"))
+            if not lead.get("duplicate"):
+                self.audit(tid, "customer", "request.created", {"lead_id": lead["id"]})
+            return lead["id"]
+
+    def my_requests(self, emp, customer):
+        with self.transaction():
+            rows = self.conn.execute(
+                "SELECT l.id,l.note,l.created_at,r.status FROM leads l JOIN customer_requests r "
+                "ON r.lead_id=l.id AND r.tenant_id=l.tenant_id "
+                "WHERE l.tenant_id=? AND l.employee_id=? AND r.account_id=? "
+                "ORDER BY l.created_at DESC LIMIT 50",
+                (emp["tenant_id"], emp["id"], customer["id"])).fetchall()
+            return [dict(r) for r in rows]
+
+    def set_request_status(self, tenant_id, lead_id, status):
+        with self.transaction():
+            cur = self.conn.execute(
+                "UPDATE customer_requests SET status=? WHERE tenant_id=? AND lead_id=?",
+                (status, tenant_id, lead_id))
+            if cur.rowcount:
+                self.audit(tenant_id, "operator", "request.updated",
+                           {"lead_id": lead_id, "status": status})
+            return bool(cur.rowcount)
+
+    def web_link(self, tenant_id, eid, action="read"):
+        with self.transaction():
+            row = self.conn.execute(
+                "SELECT channels, active FROM employees WHERE tenant_id=? AND id=?",
+                (tenant_id, eid)).fetchone()
+            if not row:
+                return None
+            if action == "enable":
+                if not row["active"] or "web" not in json.loads(row["channels"]):
+                    raise ValueError("Enable web channel and employee first")
+                self.conn.execute(
+                    "INSERT INTO web_links (employee_id, tenant_id, token) VALUES (?,?,?) "
+                    "ON CONFLICT(employee_id) DO UPDATE SET token=excluded.token "
+                    "WHERE web_links.tenant_id=excluded.tenant_id",
+                    (eid, tenant_id, secrets.token_urlsafe(32)))
+            elif action == "disable":
+                self.conn.execute("DELETE FROM web_links WHERE tenant_id=? AND employee_id=?",
+                                  (tenant_id, eid))
+            if action != "read":
+                self.audit(tenant_id, "admin", "web_link." + action, {"employee_id": eid})
+            link = self.conn.execute(
+                "SELECT token FROM web_links WHERE tenant_id=? AND employee_id=?",
+                (tenant_id, eid)).fetchone()
+            return {"token": link["token"] if link else None}
+
+    def guest_employee(self, token):
+        # Resolve on the primary so revocation takes effect across replicas.
+        with self.transaction():
+            row = self.conn.execute(
+                "SELECT e.*, t.name AS company_name FROM web_links w JOIN employees e "
+                "ON w.employee_id=e.id AND w.tenant_id=e.tenant_id "
+                "JOIN tenants t ON t.id=e.tenant_id "
+                "WHERE w.token=? AND e.active=1 AND t.status='active'", (token,)).fetchone()
+            if not row or "web" not in json.loads(row["channels"]):
+                return None
+            if self.company_block_reason(row["tenant_id"]):
+                return None
+            return self._employee(row)
+
+    def recent_messages(self, tenant_id, cid):
+        rows = self.conn.execute(
+            "SELECT direction, body, created_at FROM conversation_messages "
+            "WHERE tenant_id=? AND conversation_id=? ORDER BY created_at DESC LIMIT 100",
+            (tenant_id, cid)).fetchall()
+        return [dict(row) for row in reversed(rows)]
+
+    def knowledge_documents(self, tenant_id, eid):
+        rows = self.conn.execute(
+            "SELECT id, title, body FROM employee_knowledge "
+            "WHERE tenant_id=? AND employee_id=? ORDER BY created_at DESC LIMIT 20",
+            (tenant_id, eid)).fetchall()
+        return [dict(row) for row in rows]
+
+    def add_knowledge(self, tenant_id, eid, title, body):
+        with self.transaction():
+            lock = " FOR UPDATE" if self.dialect == "postgres" else ""
+            employee = self.conn.execute(
+                "SELECT id FROM employees WHERE tenant_id=? AND id=?" + lock,
+                (tenant_id, eid)).fetchone()
+            if not employee:
+                return None
+            if len(self.knowledge_documents(tenant_id, eid)) >= 20:
+                raise ValueError("Document limit reached")
+            doc_id = _id()
+            self.conn.execute(
+                "INSERT INTO employee_knowledge VALUES (?,?,?,?,?,?)",
+                (doc_id, tenant_id, eid, title, body, time.time()))
+            self.audit(tenant_id, "admin", "knowledge.added",
+                       {"employee_id": eid, "document_id": doc_id})
+            return {"id": doc_id, "title": title, "body": body}
+
+    def delete_knowledge(self, tenant_id, eid, doc_id):
+        with self.transaction():
+            cur = self.conn.execute(
+                "DELETE FROM employee_knowledge WHERE tenant_id=? AND employee_id=? AND id=?",
+                (tenant_id, eid, doc_id))
+            if cur.rowcount:
+                self.audit(tenant_id, "admin", "knowledge.deleted",
+                           {"employee_id": eid, "document_id": doc_id})
+            return bool(cur.rowcount)
 
     # -- connectors -----------------------------------------------------
     def create_connector(self, tenant_id, data):
@@ -607,28 +780,30 @@ class Store:
     # -- leads / messages ----------------------------------------------
     def create_lead(self, tenant_id, employee_id, record_id, contact, note,
                     idempotency_key=None):
-        if idempotency_key:
-            row = self.conn.execute(
-                "SELECT * FROM leads WHERE tenant_id=? AND idempotency_key=?",
-                (tenant_id, idempotency_key)).fetchone()
-            if row:
-                d = dict(row)
-                return {"id": d["id"], "record_id": d["record_id"],
-                        "contact": d["contact"], "note": d["note"],
-                        "duplicate": True}
         lid = _id()
-        self.conn.execute(
+        cur = self.conn.execute(
             "INSERT INTO leads (id,tenant_id,employee_id,record_id,contact,"
-            "note,created_at,idempotency_key) VALUES (?,?,?,?,?,?,?,?)",
+            "note,created_at,idempotency_key) VALUES (?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(tenant_id, idempotency_key) WHERE idempotency_key IS NOT NULL "
+            "DO NOTHING",
             (lid, tenant_id, employee_id, record_id, contact, note,
-             time.time(), idempotency_key))
+             time.time(), idempotency_key or None))
         self._commit()
+        if not cur.rowcount:
+            row = self.conn.execute(
+                "SELECT id, record_id, contact, note FROM leads "
+                "WHERE tenant_id=? AND idempotency_key=?",
+                (tenant_id, idempotency_key)).fetchone()
+            return {**dict(row), "duplicate": True}
         return {"id": lid, "record_id": record_id, "contact": contact, "note": note}
 
     def list_leads(self, tenant_id, limit=100, offset=0):
         limit, offset = _page(limit, offset)
         rows = self.conn.execute(
-            "SELECT * FROM leads WHERE tenant_id=? ORDER BY created_at DESC "
+            "SELECT l.*,r.status AS request_status,e.name AS employee_name FROM leads l "
+            "LEFT JOIN customer_requests r ON r.lead_id=l.id AND r.tenant_id=l.tenant_id "
+            "LEFT JOIN employees e ON e.id=l.employee_id AND e.tenant_id=l.tenant_id "
+            "WHERE l.tenant_id=? ORDER BY l.created_at DESC "
             "LIMIT ? OFFSET ?", (tenant_id, limit, offset)).fetchall()
         return [self._row(r) for r in rows]
 
@@ -758,24 +933,18 @@ class Store:
 
     def get_or_create_conversation(self, tenant_id, employee_id, channel_id,
                                    customer_id, channel_type="whatsapp"):
-        row = self.conn.execute(
-            "SELECT * FROM conversations WHERE channel_id=? AND customer_id=?",
-            (channel_id, customer_id)).fetchone()
         now = time.time()
-        if row:
-            self.conn.execute(
-                "UPDATE conversations SET last_message_at=? WHERE id=?",
-                (now, row["id"]))
-            self._commit()
-            return self._conversation(self.conn.execute(
-                "SELECT * FROM conversations WHERE id=?", (row["id"],)).fetchone())
-        cid = _id()
-        self.conn.execute(
-            "INSERT INTO conversations VALUES (?,?,?,?,?,?,?,?,?)",
-            (cid, tenant_id, employee_id, channel_id, channel_type,
-             customer_id, 0, now, now))
+        row = self.conn.execute(
+            "INSERT INTO conversations VALUES (?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(channel_id, customer_id) DO UPDATE "
+            "SET last_message_at=excluded.last_message_at "
+            "WHERE conversations.tenant_id=excluded.tenant_id RETURNING *",
+            (_id(), tenant_id, employee_id, channel_id, channel_type,
+             customer_id, 0, now, now)).fetchone()
         self._commit()
-        return self.get_conversation(tenant_id, cid)
+        if not row:
+            raise ValueError("channel does not belong to company")
+        return self._conversation(row)
 
     def get_conversation(self, tenant_id, cid):
         row = self.conn.execute(
@@ -929,13 +1098,13 @@ class Store:
             rows = self.conn.execute(
                 "SELECT c.*, t.name AS company_name, e.name AS employee_name "
                 "FROM contracts c JOIN tenants t ON t.id=c.tenant_id "
-                "LEFT JOIN employees e ON e.id=c.employee_id "
+                "LEFT JOIN employees e ON e.id=c.employee_id AND e.tenant_id=c.tenant_id "
                 "WHERE c.tenant_id=? ORDER BY c.created_at LIMIT ? OFFSET ?", (tenant_id, limit, offset)).fetchall()
         else:
             rows = self.conn.execute(
                 "SELECT c.*, t.name AS company_name, e.name AS employee_name "
                 "FROM contracts c JOIN tenants t ON t.id=c.tenant_id "
-                "LEFT JOIN employees e ON e.id=c.employee_id "
+                "LEFT JOIN employees e ON e.id=c.employee_id AND e.tenant_id=c.tenant_id "
                 "ORDER BY c.created_at LIMIT ? OFFSET ?", (limit, offset)).fetchall()
         return [dict(r) for r in rows]
 
@@ -1066,20 +1235,21 @@ class Store:
         sub = self.get_subscription(tenant_id, sid)
         if not sub:
             return None
-        existing = self.conn.execute(
-            "SELECT * FROM invoices WHERE subscription_id=? AND period_start=?",
-            (sid, sub["current_period_start"])).fetchone()
-        if existing:
-            return dict(existing)
         today = datetime.date.today()
         iid = _id()
-        self.conn.execute(
-            "INSERT INTO invoices VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        cur = self.conn.execute(
+            "INSERT INTO invoices VALUES (?,?,?,?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(subscription_id, period_start) DO NOTHING",
             (iid, tenant_id, sid, sub["current_period_start"],
              sub["current_period_end"], sub["monthly_price"], sub["currency"],
              "unpaid", today.isoformat(),
              (today + datetime.timedelta(days=7)).isoformat(), None, time.time()))
         self._commit()
+        if not cur.rowcount:
+            row = self.conn.execute(
+                "SELECT * FROM invoices WHERE tenant_id=? AND subscription_id=? AND period_start=?",
+                (tenant_id, sid, sub["current_period_start"])).fetchone()
+            return dict(row) if row else None
         self.audit(tenant_id, actor, "invoice.generated",
                    {"invoice_id": iid, "subscription_id": sid,
                     "amount": sub["monthly_price"]})
@@ -1097,14 +1267,14 @@ class Store:
             rows = self.conn.execute(
                 "SELECT i.*, t.name AS company_name, s.plan_name FROM invoices i "
                 "JOIN tenants t ON t.id=i.tenant_id "
-                "JOIN subscriptions s ON s.id=i.subscription_id "
+                "JOIN subscriptions s ON s.id=i.subscription_id AND s.tenant_id=i.tenant_id "
                 "WHERE i.tenant_id=? ORDER BY i.created_at DESC LIMIT ? OFFSET ?",
                 (tenant_id, limit, offset)).fetchall()
         else:
             rows = self.conn.execute(
                 "SELECT i.*, t.name AS company_name, s.plan_name FROM invoices i "
                 "JOIN tenants t ON t.id=i.tenant_id "
-                "JOIN subscriptions s ON s.id=i.subscription_id "
+                "JOIN subscriptions s ON s.id=i.subscription_id AND s.tenant_id=i.tenant_id "
                 "ORDER BY i.created_at DESC LIMIT ? OFFSET ?", (limit, offset)).fetchall()
         return [dict(r) for r in rows]
 
@@ -1138,10 +1308,22 @@ class Store:
         company = self.get_company(tenant_id)
         if company and company.get("status") == "suspended":
             return "suspended"
-        subs = self.list_subscriptions(tenant_id)
-        if subs and not any(s["status"] == "active" for s in subs):
+        if not company:
+            return "suspended"
+        counts = self.conn.execute(
+            "SELECT COUNT(*) AS total, COUNT(CASE WHEN status='active' THEN 1 END) AS active "
+            "FROM subscriptions WHERE tenant_id=?", (tenant_id,)).fetchone()
+        if counts["total"] and not counts["active"]:
             return "subscription_inactive"
         return None
+
+    def company_overview(self, tenant_id):
+        return dict(self.conn.execute(
+            "SELECT (SELECT COUNT(*) FROM employees WHERE tenant_id=?) AS employees, "
+            "(SELECT COUNT(*) FROM employees WHERE tenant_id=? AND active=1) AS active_employees, "
+            "(SELECT COUNT(*) FROM employee_tasks WHERE tenant_id=? AND enabled=1) AS enabled_tasks, "
+            "(SELECT COUNT(*) FROM conversations WHERE tenant_id=? AND needs_human=1) AS escalations",
+            (tenant_id,) * 4).fetchone())
 
     def admin_overview(self):
         def q(sql):
@@ -1153,6 +1335,11 @@ class Store:
                                     ).fetchone()
             return row["n"] if isinstance(row, dict) else row[0]
         return {
+            "billing": [dict(r) for r in self.conn.execute(
+                "SELECT currency, SUM(mrr) AS mrr, SUM(unpaid) AS unpaid FROM ("
+                "SELECT currency, monthly_price AS mrr, 0 AS unpaid FROM subscriptions WHERE status='active' "
+                "UNION ALL SELECT currency, 0, amount FROM invoices WHERE status='unpaid'"
+                ") totals GROUP BY currency ORDER BY currency").fetchall()],
             "companies": q("SELECT COUNT(*) FROM tenants"),
             "active_employees": q(
                 "SELECT COUNT(*) FROM employees WHERE active=1"),
@@ -1173,8 +1360,7 @@ class Store:
     def list_all_employees(self, limit=100, offset=0):
         limit, offset = _page(limit, offset)
         rows = self.conn.execute(
-            "SELECT e.*, t.name AS company_name FROM employees e "
-            "JOIN tenants t ON t.id=e.tenant_id ORDER BY e.created_at "
+            self._employee_page + " ORDER BY e.created_at, e.id "
             "LIMIT ? OFFSET ?", (limit, offset)).fetchall()
         return self._employees_with_tasks(rows)
 
@@ -1188,6 +1374,9 @@ class Store:
             d["allowed_tools"] = json.loads(d["allowed_tools"])
             d["allow_writes"] = bool(d["allow_writes"])
             d["active"] = bool(d["active"])
+            config = json.loads(d.pop("source_config") or "{}")
+            if d["source_type"] == "sql":
+                d["source_type"] = "postgres" if config.get("dsn_env") else "sqlite"
             d["tasks"] = []
             employees.append(d)
             ids.append(d["id"])
@@ -1199,7 +1388,8 @@ class Store:
             by_emp = {e["id"]: e for e in employees}
             for tr in task_rows:
                 task = self._task(tr)
-                if task["employee_id"] in by_emp:
+                if (task["employee_id"] in by_emp and
+                        task["tenant_id"] == by_emp[task["employee_id"]]["tenant_id"]):
                     by_emp[task["employee_id"]]["tasks"].append(task)
         return employees
 

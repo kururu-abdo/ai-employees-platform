@@ -2,3 +2,8 @@
 fastapi==0.168.5
 uvicorn==0.58.0
 # Postgres/Redis scale-out deps live in requirements-scale.txt
+pypdfium2==5.16.1
+pillow==13.0.0
+defusedxml==0.7.1
+striprtf==0.0.35
+xlrd==2.0.2

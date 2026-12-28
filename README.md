@@ -31,7 +31,10 @@ same way. See [docs/WHATSAPP.md](docs/WHATSAPP.md).
 
 The **developer dashboard** at `/admin` (Arabic RTL, `ADMIN_API_KEY`
 protected) manages companies, employees and their duties/tasks, contracts,
-and monthly subscriptions/invoices with an MRR overview. See
+and monthly subscriptions/invoices with totals by currency. Companies use
+**`/dashboard`** with their tenant API key. Use `.venv/bin/python scripts/run_local.py`
+to read the local database path and admin key from `.env`. Read the
+[launch review](docs/LAUNCH.md) before exposing any port. See
 [docs/ADMIN.md](docs/ADMIN.md).
 
 ## Key ideas
@@ -78,8 +81,9 @@ curl localhost:8000/leads -H "X-API-Key: $KEY"
 curl localhost:8000/audit -H "X-API-Key: $KEY"
 ```
 
-Docker: `docker compose up --build` (seeds demo data on first start via
-`SEED_DEMO=1`, see compose file; check logs for the API key).
+Docker binds to loopback. Set a fresh `ADMIN_API_KEY` before running
+`docker compose up --build`. Demo seeding is off by default. Only enable
+`SEED_DEMO=1` for disposable development data as it prints the demo key.
 
 ## Scaling: distributed DB + load balancing
 
@@ -109,7 +113,10 @@ primary failover in compose — managed Postgres recommended):
   until a human resumes it, and template messages outside the 24h window.
   Full setup: [docs/WHATSAPP.md](docs/WHATSAPP.md).
 
-## Admin API (all need `X-API-Key`; tenant creation needs `X-Admin-Key`)
+## API access
+
+Company routes require `X-API-Key`. Developer routes and tenant creation
+require `X-Admin-Key`. POST and PATCH on connectors and channels require both keys.
 
 | Endpoint | Purpose |
 |---|---|
@@ -125,13 +132,14 @@ primary failover in compose — managed Postgres recommended):
 | `GET /leads`, `GET /audit` | Booking leads and audit trail |
 | `GET/POST/PATCH/DELETE /employees/{id}/tasks` | Employee duties |
 | `GET/POST /contracts`, `GET /subscriptions`, `GET /invoices` | Own commercial records |
+| `GET /dashboard` | Company portal (Arabic RTL) |
 | `GET /admin` | Developer dashboard UI (Arabic RTL) |
 | `/admin/overview`, `/admin/companies`, `/admin/employees`, `/admin/contracts`, `/admin/subscriptions`, `/admin/invoices` | Cross-company developer API (`X-Admin-Key`) |
 
 Example — move an employee to a client's existing Postgres table by config:
 
 ```bash
-curl -X POST localhost:8000/connectors -H "X-API-Key: $KEY" \
+curl -X POST localhost:8000/connectors -H "X-API-Key: $KEY" -H "X-Admin-Key: $ADMIN_API_KEY" \
   -H 'Content-Type: application/json' -d '{
   "name":"Client listings","type":"sql",
   "config":{"dsn_env":"CLIENT_DB_DSN","table":"listings"},
@@ -188,7 +196,9 @@ Local smoke: ~2,700–3,000 grounded chat req/s, single-chat p50 ≈ 0.18 ms
 - [docs/RELIABILITY.md](docs/RELIABILITY.md) — SLOs, failure modes, backup/restore
 - [docs/PERFORMANCE.md](docs/PERFORMANCE.md) — measured local latency/throughput, scaling path
 - [docs/SCALING.md](docs/SCALING.md) — distributed DB, load balancing, RLS, sharding path, failure modes
-- [docs/CI.md](docs/CI.md) — CI workflow (add manually; see note there)
+- [docs/CI.md](docs/CI.md) — GitHub Actions verification, controlled image publication and promotion
+- [docs/DEVOPS.md](docs/DEVOPS.md) — production deployment, availability, autoscaling and recovery
+- [docs/CHANNELS.md](docs/CHANNELS.md) — Arabic setup guide for logins, employee links and customer orders
 
 ## Roadmap
 

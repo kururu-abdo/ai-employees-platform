@@ -13,12 +13,17 @@ x-app: &app
     args: {INSTALL_SCALE_DEPS: "1"}
   environment:
     DATABASE_URL: postgresql://platform:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@pgbouncer:6432/platform
-    DATABASE_REPLICA_URLS: postgresql://platform:${POSTGRES_PASSWORD}@postgres-replica:5432/platform
+    APP_ENV: ${APP_ENV:-production}
+    ENABLE_HSTS: ${ENABLE_HSTS:-0}
+    # Opt in only after validating replication lag for authorization reads.
+    DATABASE_REPLICA_URLS: ${DATABASE_REPLICA_URLS:-}
     REDIS_URL: redis://redis:6379/0
     ADMIN_API_KEY: ${ADMIN_API_KEY:?set ADMIN_API_KEY}
     WHATSAPP_APP_SECRET: ${WHATSAPP_APP_SECRET:-}
     WHATSAPP_ACCESS_TOKEN: ${WHATSAPP_ACCESS_TOKEN:-}
     LLM_API_KEY: ${LLM_API_KEY:-}
+    LLM_BASE_URL: ${LLM_BASE_URL:-https://api.openai.com/v1}
+    PUBLIC_CHAT_ORIGIN: ${PUBLIC_CHAT_ORIGIN:-}
     TRUSTED_PROXIES: 172.16.0.0/12
     DB_POOL_MAX: "10"
   depends_on:
@@ -29,7 +34,7 @@ x-app: &app
 services:
   lb:
     image: nginx:1.27-alpine
-    ports: ["8080:80"]
+    ports: ["127.0.0.1:8080:80"]
     volumes: ["./deploy/nginx.conf:/etc/nginx/nginx.conf:ro"]
     depends_on: [app1, app2, app3]
     restart: unless-stopped
